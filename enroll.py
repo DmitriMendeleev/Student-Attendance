@@ -258,36 +258,39 @@ def enroll_student_from_captures(
     thumbnail_bytes = encode_thumbnail_jpeg(best_chip, quality=85)
     thumb_kb = len(thumbnail_bytes) / 1024.0
 
-    # Step 4: Pack all 5 embeddings into (5, 128) float32 array — DO NOT AVERAGE
+    # Step 4: Pack all 5 embeddings into (5, D) float32 array — DO NOT AVERAGE
     embeddings_matrix = np.stack(embeddings, axis=0).astype(np.float32)
-    assert embeddings_matrix.shape == (5, 128), f"Unexpected shape {embeddings_matrix.shape}"
+    assert embeddings_matrix.shape[0] == 5 and embeddings_matrix.shape[1] in (128, 512), f"Unexpected shape {embeddings_matrix.shape}"
 
     # Step 4.5: Cross-Roll Duplicate Face Check (Block if matching an existing student >= noise floor)
     try:
-        existing_students = db.get_all_students(db_path)
+        existing_students = db.get_all_students(db_path, model_name=models.recognizer.model_name)
+        if len(existing_students) == 0:
+            existing_students = db.get_all_students(db_path, model_name=None)
         for est in existing_students:
             if est["roll_no"] != roll_no and est.get("embeddings") is not None and len(est["embeddings"]) > 0:
                 est_matrix = np.stack(est["embeddings"], axis=0).astype(np.float32)
-                cross_sims = est_matrix @ embeddings_matrix.T  # (K, 5)
-                max_cross_sim = float(np.max(cross_sims))
-                if max_cross_sim >= duplicate_threshold:
-                    warn_msg = (
-                        f"[DUPLICATE FACE ALERT] Student {roll_no} ({name}) matches already-enrolled student "
-                        f"'{est['roll_no']}' ({est['name']}) with max similarity {max_cross_sim:.4f} >= noise floor ({duplicate_threshold:.4f}). "
-                        f"Policy: Cross-roll duplicate enrollments are BLOCKED."
-                    )
-                    if verbose:
-                        print(warn_msg, file=sys.stderr)
-                    return {
-                        "status": "FAILED_DUPLICATE_FACE",
-                        "reason": warn_msg,
-                        "roll_no": roll_no,
-                        "name": name,
-                        "duplicate_with_roll_no": est["roll_no"],
-                        "duplicate_with_name": est["name"],
-                        "duplicate_similarity": max_cross_sim,
-                        "dropped_captures": [],
-                    }
+                if est_matrix.shape[1] == embeddings_matrix.shape[1]:
+                    cross_sims = est_matrix @ embeddings_matrix.T  # (K, 5)
+                    max_cross_sim = float(np.max(cross_sims))
+                    if max_cross_sim >= duplicate_threshold:
+                        warn_msg = (
+                            f"[DUPLICATE FACE ALERT] Student {roll_no} ({name}) matches already-enrolled student "
+                            f"'{est['roll_no']}' ({est['name']}) with max similarity {max_cross_sim:.4f} >= noise floor ({duplicate_threshold:.4f}). "
+                            f"Policy: Cross-roll duplicate enrollments are BLOCKED."
+                        )
+                        if verbose:
+                            print(warn_msg, file=sys.stderr)
+                        return {
+                            "status": "FAILED_DUPLICATE_FACE",
+                            "reason": warn_msg,
+                            "roll_no": roll_no,
+                            "name": name,
+                            "duplicate_with_roll_no": est["roll_no"],
+                            "duplicate_with_name": est["name"],
+                            "duplicate_similarity": max_cross_sim,
+                            "dropped_captures": [],
+                        }
     except Exception as e:
         if verbose:
             print(f"[!] Warning during cross-roll duplicate check: {e}", file=sys.stderr)
@@ -300,6 +303,8 @@ def enroll_student_from_captures(
             embeddings=embeddings_matrix,
             thumbnail=thumbnail_bytes,
             db_path=db_path,
+            model_name=models.recognizer.model_name,
+            model_version=models.recognizer.model_version,
         )
         return {
             "status": "ENROLLED",

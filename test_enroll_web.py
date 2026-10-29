@@ -278,7 +278,7 @@ class TestWebEnrollment(unittest.TestCase):
             student = db.get_student(test_roll, self.test_db_path)
             self.assertIsNotNone(student)
             self.assertEqual(student["name"], test_name)
-            self.assertEqual(student["embeddings"].shape, (5, 128))
+            self.assertIn(student["embeddings"].shape, [(5, 128), (5, 512)])
             self.assertTrue(len(student["thumbnail"]) > 0)
             self.assertEqual(student["thumbnail"][:2], b"\xff\xd8")  # JPEG header
 

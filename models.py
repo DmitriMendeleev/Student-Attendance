@@ -76,12 +76,31 @@ class ModelLoader:
                 top_k=self.top_k,
             )
 
-            from recognizers.sface import SFaceRecognizer
+            # SFace instance retained for landmark-based affine alignment (.alignCrop)
             raw_sface = cv2.FaceRecognizerSF.create(
                 model=sface_path,
                 config="",
             )
-            self.recognizer = SFaceRecognizer(sface_instance=raw_sface)
+            self._aligner = raw_sface
+
+            # Active recognizer selection
+            rec_cfg = self.config.get("models", {}).get("recognizer", {})
+            if isinstance(rec_cfg, str):
+                active_rec = rec_cfg.lower()
+            elif isinstance(rec_cfg, dict):
+                active_rec = str(rec_cfg.get("active", "sface")).lower()
+            else:
+                active_rec = "sface"
+
+            if active_rec == "arcface":
+                from recognizers.arcface import ArcFaceRecognizer
+                arcface_path = "models/w600k_mbf.onnx"
+                if isinstance(rec_cfg, dict) and "path" in rec_cfg:
+                    arcface_path = rec_cfg["path"]
+                self.recognizer = ArcFaceRecognizer(model_path=arcface_path)
+            else:
+                from recognizers.sface import SFaceRecognizer
+                self.recognizer = SFaceRecognizer(sface_instance=raw_sface)
 
             self._current_input_size = self.initial_input_size
             self._initialized = True
@@ -149,35 +168,36 @@ class ModelLoader:
 
     def align_face(self, image: np.ndarray, face_box: np.ndarray) -> np.ndarray:
         """
-        Align and crop face using SFace landmark-based affine transformation.
+        Align and crop face using landmark-based affine transformation.
         Returns 112x112 aligned BGR face chip.
         """
         if image is None or face_box is None:
             raise ValueError("Image and face_box must be provided.")
-        aligned_face = self.recognizer.alignCrop(image, face_box)
-        return aligned_face
+        if hasattr(self.recognizer, "alignCrop"):
+            return self.recognizer.alignCrop(image, face_box)
+        return self._aligner.alignCrop(image, face_box)
 
     def extract_feature(self, image: np.ndarray, face_box: np.ndarray) -> np.ndarray:
         """
-        Extract 128-dimensional L2-normalized embedding vector from face.
+        Extract L2-normalized embedding vector from face.
         """
         aligned_face = self.align_face(image, face_box)
         return self.recognizer.extract_embedding(aligned_face)
 
     def match(self, feature1: np.ndarray, feature2: np.ndarray, metric: str = "cosine") -> float:
         """
-        Compare two 128-d feature embeddings.
-        metric: 'cosine' (higher is more similar, threshold ~0.363)
-                'l2' (lower is more similar, threshold ~1.128)
+        Compare two feature embeddings.
+        metric: 'cosine' (higher is more similar)
+                'l2' (lower is more similar)
         """
-        f1 = feature1.reshape(1, -1)
-        f2 = feature2.reshape(1, -1)
-        if metric.lower() == "cosine":
-            return float(self.recognizer.match(f1, f2, cv2.FaceRecognizerSF_FR_COSINE))
-        elif metric.lower() == "l2":
-            return float(self.recognizer.match(f1, f2, cv2.FaceRecognizerSF_FR_NORM_L2))
-        else:
-            raise ValueError(f"Unknown metric '{metric}'. Choose 'cosine' or 'l2'.")
+        if hasattr(self.recognizer, "match") and metric.lower() in ("cosine", "l2"):
+            f1 = feature1.reshape(1, -1)
+            f2 = feature2.reshape(1, -1)
+            if metric.lower() == "cosine":
+                return float(self.recognizer.match(f1, f2, cv2.FaceRecognizerSF_FR_COSINE))
+            elif metric.lower() == "l2":
+                return float(self.recognizer.match(f1, f2, cv2.FaceRecognizerSF_FR_NORM_L2))
+        return float(self.recognizer.compute_similarity(feature1, feature2))
 
     def is_same_person(self, feature1: np.ndarray, feature2: np.ndarray, metric: str = "cosine") -> bool:
         score = self.match(feature1, feature2, metric)

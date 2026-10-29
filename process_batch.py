@@ -354,6 +354,12 @@ def process_batch(
     # Initialize Recognition Engine
     engine = RecognitionEngine(db_path=db_path, config_path=config_path, calibration_path=calibration_path)
 
+    # Check if session has an associated cohort course_id (Cohort Filtering)
+    session_course_id = db.get_session_course_id(session_id, db_path=db_path)
+    if session_course_id is not None:
+        print(f"[*] Restricting recognition gallery to Course Cohort ID: {session_course_id}")
+        engine.reload_gallery(course_id=session_course_id)
+
     # Step 4: Display active calibration and warn if synthetic-only
     calib_mode = engine.calibration_metadata.get("mode", "UNSPECIFIED")
     print(
@@ -491,10 +497,8 @@ def process_batch(
                     total_needs_review += 1
                     continue
 
-                # Extract SFace 128-d embedding and match
-                raw_feat = engine.models.recognizer.feature(aligned_chip).flatten().astype(np.float32)
-                norm = np.linalg.norm(raw_feat)
-                query_feat = raw_feat / norm if norm > 1e-6 else raw_feat
+                # Extract feature embedding and match
+                query_feat = engine.models.recognizer.extract_embedding(aligned_chip).flatten().astype(np.float32)
 
                 match_res = engine.match_vectorized(query_feat)
                 match_res["face_idx"] = f_idx

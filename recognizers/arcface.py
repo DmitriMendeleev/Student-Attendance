@@ -77,3 +77,7 @@ class ArcFaceRecognizer(BaseFaceRecognizer):
         Computes cosine similarity (dot product of L2-normalized vectors) in range [-1.0, 1.0].
         """
         return float(np.dot(embedding1.flatten(), embedding2.flatten()))
+
+    def feature(self, face_chip: np.ndarray) -> np.ndarray:
+        """Backward-compatible alias matching cv2.FaceRecognizerSF.feature signature."""
+        return self.extract_embedding(face_chip).reshape(1, -1)
