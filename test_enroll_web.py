@@ -250,6 +250,9 @@ class TestWebEnrollment(unittest.TestCase):
             self.assertFalse(data["success"])
             self.assertIn("already exists", data["error"])
 
+            # Clean up TEST_DUP so subsequent tests do not encounter cross-roll duplicate face blocking
+            db.delete_student("TEST_DUP", db_path=self.test_db_path)
+
     def test_07_successful_enrollment_and_thumbnail(self):
         """Successfully enrolls a new student with 5 in-memory decoded captures, embeds, and serves thumbnail."""
         test_roll = "CS99"

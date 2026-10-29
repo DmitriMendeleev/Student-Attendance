@@ -65,17 +65,21 @@ class RecognitionEngine:
 
     def load_calibration(self, calibration_path: str = DEFAULT_CALIBRATION_FILE):
         """Loads empirical operating threshold and margin from calibration.json."""
+        self.noise_floor = 0.5096
         if os.path.exists(calibration_path):
             try:
                 with open(calibration_path, "r") as f:
                     data = json.load(f)
-                    self.threshold = float(data.get("threshold", FALLBACK_THRESHOLD))
-                    self.margin_threshold = float(data.get("margin", FALLBACK_MARGIN))
+                    rec_cfg = data.get("recommended_config", {})
+                    self.threshold = float(rec_cfg.get("score_threshold", data.get("threshold", FALLBACK_THRESHOLD)))
+                    self.margin_threshold = float(rec_cfg.get("margin_threshold", data.get("margin", FALLBACK_MARGIN)))
+                    self.noise_floor = float(rec_cfg.get("noise_floor", data.get("noise_floor", 0.5096)))
                     self.calibration_metadata = data
+                    calib_status = rec_cfg.get("status", data.get("mode", "UNSPECIFIED"))
                     print(
                         f"[*] Loaded calibration: Threshold={self.threshold:.4f}, "
-                        f"Margin={self.margin_threshold:.4f} "
-                        f"({data.get('mode', 'UNSPECIFIED')})"
+                        f"Margin={self.margin_threshold:.4f}, NoiseFloor={self.noise_floor:.4f} "
+                        f"({calib_status})"
                     )
                     return
             except Exception as e:
@@ -83,7 +87,7 @@ class RecognitionEngine:
 
         print(
             f"[*] Using fallback thresholds: Threshold={self.threshold:.4f}, "
-            f"Margin={self.margin_threshold:.4f}"
+            f"Margin={self.margin_threshold:.4f}, NoiseFloor={self.noise_floor:.4f}"
         )
 
     def reload_gallery(self):
@@ -123,9 +127,16 @@ class RecognitionEngine:
         self.gallery_tensor = np.stack(tensors, axis=0).astype(np.float32)
         assert self.gallery_tensor.shape == (self.num_students, 5, 128)
 
+        # Load negative evidence (human-rejected face embeddings)
+        rejected_records = db.get_all_rejected_embeddings(self.db_path)
+        if rejected_records:
+            self.rejected_tensor = np.stack([r["embedding"] for r in rejected_records], axis=0).astype(np.float32)
+        else:
+            self.rejected_tensor = np.empty((0, 128), dtype=np.float32)
+
         print(
             f"[✓] Loaded gallery tensor into memory: shape={self.gallery_tensor.shape}, "
-            f"dtype={self.gallery_tensor.dtype} ({self.num_students} enrolled students)"
+            f"dtype={self.gallery_tensor.dtype} ({self.num_students} enrolled students, {len(self.rejected_tensor)} rejected embeddings)"
         )
 
     def match_vectorized(self, query_embedding: np.ndarray) -> dict:
@@ -136,12 +147,13 @@ class RecognitionEngine:
           1. Single BLAS matrix multiplication computes all N x 5 similarities at once.
           2. Max per student produces (N,) scores.
           3. Margin = best score minus second-best DISTINCT student's score.
+          4. Negative Evidence: Evaluates similarity to human-rejected faces in rejected_embeddings.
           
         Constraint: ZERO Python loops over students or templates.
         
         Returns:
             dict with match decision, roll_no, name, confidence, margin, winning template,
-            and runner-up details.
+            runner-up details, and negative evidence flags.
         """
         if self.num_students == 0:
             return {
@@ -155,6 +167,8 @@ class RecognitionEngine:
                 "winning_template_idx": -1,
                 "second_best_roll_no": None,
                 "second_best_score": 0.0,
+                "negative_match": False,
+                "max_rejected_score": 0.0,
             }
 
         # Ensure normalized 1D float32 array
@@ -203,8 +217,18 @@ class RecognitionEngine:
             best_ref_id = self.student_ref_ids[0]
             runner_up_roll_no = None
 
-        # Match Decision Rule: score >= threshold AND margin >= margin_threshold
-        is_match = (best_score >= self.threshold) and (margin >= self.margin_threshold)
+        # Step 3.5: Negative Evidence Check (against human-rejected faces)
+        negative_match = False
+        max_rejected_score = 0.0
+        if hasattr(self, "rejected_tensor") and len(self.rejected_tensor) > 0:
+            rej_sims = self.rejected_tensor @ q
+            max_rejected_score = float(np.max(rej_sims))
+            # If query is closer to a rejected face than best student or above noise floor and competitive:
+            if max_rejected_score >= best_score or (max_rejected_score >= self.noise_floor and max_rejected_score >= best_score - 0.05):
+                negative_match = True
+
+        # Match Decision Rule: score >= threshold AND margin >= margin_threshold AND NOT negative_match
+        is_match = (best_score >= self.threshold) and (margin >= self.margin_threshold) and (not negative_match)
 
         return {
             "match": bool(is_match),
@@ -218,6 +242,8 @@ class RecognitionEngine:
             "winning_template_idx": winning_template,
             "second_best_roll_no": runner_up_roll_no,
             "second_best_score": runner_up_score,
+            "negative_match": bool(negative_match),
+            "max_rejected_score": float(max_rejected_score),
             "threshold": float(self.threshold),
             "margin_threshold": float(self.margin_threshold),
             "all_student_scores": student_scores,

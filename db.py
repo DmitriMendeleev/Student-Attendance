@@ -457,9 +457,9 @@ def record_attendance_sticky(
     db_path: str = None,
 ) -> bool:
     """
-    Record attendance with sticky manual protection and first auto-write win.
-    Uses ON CONFLICT(session_id, student_ref_id) DO NOTHING.
-    Returns True if row was inserted, False if row already existed (kept untouched).
+    Record attendance with sticky manual protection and max-pooled confidence upsert.
+    Uses ON CONFLICT(session_id, student_ref_id) DO UPDATE SET confidence = MAX(attendance.confidence, excluded.confidence).
+    Automatically suppresses unresolved review items for this student in the same session.
     """
     conn = get_connection(db_path)
     try:
@@ -468,11 +468,28 @@ def record_attendance_sticky(
                 """
                 INSERT INTO attendance (session_id, roll_no, student_ref_id, timestamp, confidence, status, manual)
                 VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, 0)
-                ON CONFLICT(session_id, student_ref_id) DO NOTHING;
+                ON CONFLICT(session_id, student_ref_id) DO UPDATE SET
+                    confidence = MAX(attendance.confidence, excluded.confidence)
+                WHERE attendance.manual = 0;
                 """,
                 (session_id, roll_no.strip(), int(student_ref_id), float(confidence), status)
             )
-            return cursor.rowcount > 0
+            inserted_or_updated = cursor.rowcount > 0
+
+            # Suppress any existing needs_review entries for this roll_no in this session
+            conn.execute(
+                """
+                UPDATE needs_review
+                SET status = 'RESOLVED',
+                    resolved_roll_no = ?,
+                    resolved_at = CURRENT_TIMESTAMP
+                WHERE session_id = ?
+                  AND candidate_roll_no = ?
+                  AND status = 'UNRESOLVED';
+                """,
+                (roll_no.strip(), session_id, roll_no.strip())
+            )
+            return inserted_or_updated
     finally:
         conn.close()
 
@@ -556,10 +573,19 @@ def insert_needs_review(
     if exists:
         return existing_id, False
 
-    x, y, w, h = [int(v) for v in face_box[:4]]
     conn = get_connection(db_path)
     try:
         with conn:
+            # Inter-photo suppression: suppress review entries for rolls already confirmed present in this session
+            if candidate_roll_no:
+                present_row = conn.execute(
+                    "SELECT 1 FROM attendance WHERE session_id = ? AND roll_no = ? AND status = 'PRESENT';",
+                    (session_id, candidate_roll_no.strip())
+                ).fetchone()
+                if present_row:
+                    return None, False
+
+            x, y, w, h = [int(v) for v in face_box[:4]]
             cursor = conn.execute(
                 """
                 INSERT INTO needs_review (
@@ -924,6 +950,17 @@ def resolve_needs_review_rejected(
                 (session_id, rev["source_photo_path"], rev["face_x"], rev["face_y"], rev["face_w"], rev["face_h"], emb_blob, reason)
             )
 
+            # Insert into rejected_embeddings for negative candidate evidence tracking
+            if emb_blob is not None:
+                conn.execute(
+                    """
+                    INSERT INTO rejected_embeddings (
+                        review_id, session_id, embedding, source_photo_path, reason
+                    ) VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (review_id, session_id, emb_blob, rev["source_photo_path"], reason)
+                )
+
             # Mark review as REJECTED
             conn.execute(
                 """
@@ -1057,6 +1094,32 @@ def stream_attendance_csv(session_id: int, db_path: str = None):
             yield output.getvalue()
             output.seek(0)
             output.truncate(0)
+    finally:
+        conn.close()
+
+
+def get_all_rejected_embeddings(db_path: str = None) -> list:
+    """Retrieve all rejected face embeddings as a list of dicts with 128-d float32 arrays."""
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT id, session_id, embedding, reason FROM rejected_embeddings WHERE embedding IS NOT NULL;"
+        ).fetchall()
+        results = []
+        for r in rows:
+            emb_blob = r["embedding"]
+            if emb_blob:
+                emb = np.frombuffer(emb_blob, dtype=np.float32).copy()
+                norm = np.linalg.norm(emb)
+                if norm > 1e-6:
+                    emb = emb / norm
+                results.append({
+                    "id": r["id"],
+                    "session_id": r["session_id"],
+                    "embedding": emb,
+                    "reason": r["reason"],
+                })
+        return results
     finally:
         conn.close()
 

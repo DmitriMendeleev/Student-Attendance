@@ -2379,6 +2379,13 @@ def enroll_page():
             flash(err, "error")
             return redirect(url_for("enroll_page"))
 
+        elif status == "FAILED_DUPLICATE_FACE":
+            err = res.get("reason", f"Face matches an existing enrolled student above the noise floor (0.5096).")
+            if is_ajax:
+                return jsonify({"success": False, "error": err}), 409
+            flash(err, "error")
+            return redirect(url_for("enroll_page"))
+
         elif status == "FAILED_OUTLIER":
             dropped = res.get("dropped_captures", [])
             err = (

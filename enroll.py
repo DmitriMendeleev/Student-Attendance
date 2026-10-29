@@ -38,9 +38,10 @@ import cv2
 import db
 from models import get_models
 
-# Outlier Detection Thresholds
-SIMILARITY_OUTLIER_THRESHOLD = 0.50  # Absolute threshold: cross-identities typically < 0.35
-RELATIVE_OUTLIER_MARGIN = 0.15       # Relative anomaly: drop if capture is > 0.15 below median cluster similarity
+# Outlier Detection Thresholds (Justified by empirical SFace cross-student noise floor μ_imp + 3*σ_imp = 0.5096)
+SIMILARITY_OUTLIER_THRESHOLD = 0.5096  # Empirical noise floor: indistinguishable from random impostor noise
+RELATIVE_OUTLIER_MARGIN = 0.15         # Relative anomaly: drop if capture is > 0.15 below median cluster similarity
+DUPLICATE_FACE_THRESHOLD = 0.5096      # Cross-roll duplicate face threshold based on empirical noise floor
 
 # Biometric Informed Consent Notice (Mandatory display for real-person enrollments)
 BIOMETRIC_CONSENT_NOTICE = (
@@ -51,14 +52,14 @@ BIOMETRIC_CONSENT_NOTICE = (
 
 def compute_pairwise_similarities(embeddings: list) -> tuple:
     """
-    Computes 5x5 pairwise cosine similarity matrix and mean similarity per capture.
+    Computes 5x5 pairwise cosine similarity matrix and median similarity per capture.
     
     Args:
         embeddings: List of 5 L2-normalized 128-d numpy arrays.
         
     Returns:
         matrix: (5, 5) float32 array where matrix[i, j] is cosine similarity
-        mean_scores: (5,) array of average similarity to the other 4 captures
+        median_scores: (5,) array of median similarity to the other 4 captures
     """
     n = len(embeddings)
     matrix = np.zeros((n, n), dtype=np.float32)
@@ -67,12 +68,12 @@ def compute_pairwise_similarities(embeddings: list) -> tuple:
             sim = float(np.dot(embeddings[i], embeddings[j]))
             matrix[i, j] = sim
 
-    mean_scores = np.zeros(n, dtype=np.float32)
+    median_scores = np.zeros(n, dtype=np.float32)
     for i in range(n):
         other_indices = [j for j in range(n) if j != i]
-        mean_scores[i] = float(np.mean(matrix[i, other_indices]))
+        median_scores[i] = float(np.median(matrix[i, other_indices]))
 
-    return matrix, mean_scores
+    return matrix, median_scores
 
 
 def compute_laplacian_variance(bgr_chip: np.ndarray) -> float:
@@ -169,23 +170,14 @@ def enroll_student_from_captures(
     verbose: bool = True,
     min_face_px: int = 48,
     blur_threshold: float = 50.0,
+    outlier_threshold: float = SIMILARITY_OUTLIER_THRESHOLD,
+    relative_outlier_margin: float = RELATIVE_OUTLIER_MARGIN,
+    duplicate_threshold: float = DUPLICATE_FACE_THRESHOLD,
 ) -> dict:
     """
     Enroll a student from 5 capture images.
-    Executes detection, alignment, embedding, outlier check, thumbnail creation, and DB write.
-    
-    Args:
-        roll_no: Unique student identifier.
-        name: Full student name.
-        images: List of 5 BGR numpy arrays.
-        models: Singleton ModelLoader instance.
-        db_path: Optional SQLite database path.
-        verbose: If True, prints step-by-step logs.
-        min_face_px: Minimum face width in pixels.
-        blur_threshold: Minimum Laplacian variance cutoff.
-        
-    Returns:
-        dict with status, student_ref_id, metrics, and dropped captures.
+    Executes detection, alignment, embedding, median outlier check, cross-roll duplicate check,
+    thumbnail creation, and DB write.
     """
     if len(images) != 5:
         return {
@@ -218,20 +210,21 @@ def enroll_student_from_captures(
     embeddings = [p["embedding"] for p in processed]
     norms = [float(np.linalg.norm(e)) for e in embeddings]
 
-    # Step 2: Pairwise Outlier Detection
-    matrix, mean_scores = compute_pairwise_similarities(embeddings)
-    median_score = float(np.median(mean_scores))
+    # Step 2: Pairwise Outlier Detection (Median-based with empirical noise floor gate)
+    matrix, median_scores = compute_pairwise_similarities(embeddings)
+    pair_sims = [matrix[i, j] for i in range(len(embeddings)) for j in range(i + 1, len(embeddings))]
+    cluster_median = float(np.median(pair_sims)) if pair_sims else float(np.median(median_scores))
 
     outliers = []
-    for idx, mean_sim in enumerate(mean_scores):
-        is_abs_outlier = mean_sim < SIMILARITY_OUTLIER_THRESHOLD
-        is_rel_outlier = (median_score - mean_sim) > RELATIVE_OUTLIER_MARGIN
+    for idx, med_sim in enumerate(median_scores):
+        is_abs_outlier = med_sim < outlier_threshold
+        is_rel_outlier = (cluster_median - med_sim) > relative_outlier_margin
         if is_abs_outlier or is_rel_outlier:
-            outlier_type = "Absolute (< 0.50)" if is_abs_outlier else f"Relative (> {RELATIVE_OUTLIER_MARGIN:.2f} below median)"
+            outlier_type = f"Absolute (< {outlier_threshold:.4f})" if is_abs_outlier else f"Relative (> {relative_outlier_margin:.2f} below cluster median)"
             outliers.append({
                 "capture_index": idx + 1,
-                "mean_similarity": float(mean_sim),
-                "threshold": SIMILARITY_OUTLIER_THRESHOLD,
+                "median_similarity": float(med_sim),
+                "threshold": outlier_threshold,
                 "rule": outlier_type,
             })
 
@@ -255,7 +248,8 @@ def enroll_student_from_captures(
             "outliers": outliers,
             "dropped_captures": dropped_indices,
             "similarity_matrix": matrix,
-            "mean_scores": mean_scores,
+            "mean_scores": median_scores,
+            "median_scores": median_scores,
             "norms": norms,
         }
 
@@ -268,6 +262,36 @@ def enroll_student_from_captures(
     # Step 4: Pack all 5 embeddings into (5, 128) float32 array — DO NOT AVERAGE
     embeddings_matrix = np.stack(embeddings, axis=0).astype(np.float32)
     assert embeddings_matrix.shape == (5, 128), f"Unexpected shape {embeddings_matrix.shape}"
+
+    # Step 4.5: Cross-Roll Duplicate Face Check (Block if matching an existing student >= noise floor)
+    try:
+        existing_students = db.get_all_students(db_path)
+        for est in existing_students:
+            if est["roll_no"] != roll_no and est.get("embeddings") is not None and len(est["embeddings"]) > 0:
+                est_matrix = np.stack(est["embeddings"], axis=0).astype(np.float32)
+                cross_sims = est_matrix @ embeddings_matrix.T  # (K, 5)
+                max_cross_sim = float(np.max(cross_sims))
+                if max_cross_sim >= duplicate_threshold:
+                    warn_msg = (
+                        f"[DUPLICATE FACE ALERT] Student {roll_no} ({name}) matches already-enrolled student "
+                        f"'{est['roll_no']}' ({est['name']}) with max similarity {max_cross_sim:.4f} >= noise floor ({duplicate_threshold:.4f}). "
+                        f"Policy: Cross-roll duplicate enrollments are BLOCKED."
+                    )
+                    if verbose:
+                        print(warn_msg, file=sys.stderr)
+                    return {
+                        "status": "FAILED_DUPLICATE_FACE",
+                        "reason": warn_msg,
+                        "roll_no": roll_no,
+                        "name": name,
+                        "duplicate_with_roll_no": est["roll_no"],
+                        "duplicate_with_name": est["name"],
+                        "duplicate_similarity": max_cross_sim,
+                        "dropped_captures": [],
+                    }
+    except Exception as e:
+        if verbose:
+            print(f"[!] Warning during cross-roll duplicate check: {e}", file=sys.stderr)
 
     # Step 5: Database Insertion
     try:
@@ -287,7 +311,8 @@ def enroll_student_from_captures(
             "norms": norms,
             "thumbnail_size_bytes": len(thumbnail_bytes),
             "thumbnail_kb": thumb_kb,
-            "mean_scores": mean_scores,
+            "mean_scores": median_scores,
+            "median_scores": median_scores,
             "dropped_captures": [],
         }
     except sqlite3.IntegrityError as err:
