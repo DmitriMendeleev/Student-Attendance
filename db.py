@@ -15,6 +15,8 @@ Adapted to the Phase 3 schema:
 """
 
 import os
+import shutil
+import glob
 import sqlite3
 import numpy as np
 import yaml
@@ -371,17 +373,117 @@ def get_all_students(db_path: str = None, model_name: str = "sface", model_versi
         conn.close()
 
 
-def delete_student(roll_no: str, db_path: str = None) -> bool:
-    """
-    Delete student by roll_no. Cascades to attendance records.
-    """
+def record_student_consent(
+    student_id: str,
+    consent_version: str = "v1.0",
+    status: str = "GIVEN",
+    db_path: str = None,
+) -> int:
+    """Records an informed consent decision (GIVEN, WITHDRAWN, REFUSED) for a student."""
     conn = get_connection(db_path)
     try:
         with conn:
-            cursor = conn.execute("DELETE FROM students WHERE roll_no = ?;", (roll_no.strip(),))
-            return cursor.rowcount > 0
+            cursor = conn.execute(
+                """
+                INSERT INTO student_consents (student_id, consent_version, status, timestamp)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP);
+                """,
+                (student_id.strip(), consent_version.strip(), status.strip())
+            )
+            return cursor.lastrowid
     finally:
         conn.close()
+
+
+def get_student_consent(student_id: str, db_path: str = None) -> list:
+    """Retrieves all consent records for a student."""
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT id, student_id, consent_version, status, timestamp FROM student_consents WHERE student_id = ? ORDER BY id DESC;",
+            (student_id.strip(),)
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def delete_student_data(
+    roll_no: str,
+    db_path: str = None,
+    enrollments_dir: str = "enrollments",
+) -> dict:
+    """
+    Executes comprehensive end-to-end Right to Erasure (GDPR) purge for a student:
+    1. Removes database student record (cascading face_embeddings, student_consents, and attendance).
+    2. Purges pending and historical review items in needs_review.
+    3. Removes student enrollment directory and raw images from enrollments/.
+    4. Logs GDPR erasure event to audit_log.
+    """
+    clean_roll = roll_no.strip()
+    conn = get_connection(db_path)
+    removed_files = []
+    student_found = False
+
+    try:
+        with conn:
+            st = conn.execute("SELECT student_ref_id, roll_no, name FROM students WHERE roll_no = ?;", (clean_roll,)).fetchone()
+            if st:
+                student_found = True
+                ref_id = st["student_ref_id"]
+                name = st["name"]
+
+                # 1. Purge needs_review items for this student
+                conn.execute("DELETE FROM needs_review WHERE candidate_roll_no = ? OR resolved_roll_no = ?;", (clean_roll, clean_roll))
+
+                # 2. Purge student_consents for this student
+                conn.execute("DELETE FROM student_consents WHERE student_id = ?;", (clean_roll,))
+
+                # 3. Delete student record (cascades face_embeddings)
+                conn.execute("DELETE FROM students WHERE roll_no = ?;", (clean_roll,))
+
+                # 3. Log GDPR purge to audit_log
+                conn.execute(
+                    """
+                    INSERT INTO audit_log (
+                        session_id, action, target_type, target_id, previous_value, new_value, reason, performed_by
+                    ) VALUES (
+                        NULL, 'DELETE_STUDENT', 'STUDENT', ?, ?, 'PURGED',
+                        'GDPR Right to Erasure end-to-end purge requested', 'privacy_worker'
+                    );
+                    """,
+                    (clean_roll, f"Student {name} (ref_id={ref_id})")
+                )
+
+        # 4. Remove physical files from enrollments/ directory
+        if os.path.exists(enrollments_dir):
+            patterns = [
+                os.path.join(enrollments_dir, f"{clean_roll}_*"),
+                os.path.join(enrollments_dir, clean_roll),
+            ]
+            for pat in patterns:
+                for match in glob.glob(pat):
+                    if os.path.isdir(match):
+                        shutil.rmtree(match, ignore_errors=True)
+                        removed_files.append(match)
+                    elif os.path.isfile(match):
+                        os.remove(match)
+                        removed_files.append(match)
+
+        return {
+            "success": student_found,
+            "roll_no": clean_roll,
+            "files_removed": removed_files,
+            "purged": student_found,
+        }
+    finally:
+        conn.close()
+
+
+def delete_student(roll_no: str, db_path: str = None) -> bool:
+    """Backward-compatible wrapper around delete_student_data."""
+    res = delete_student_data(roll_no, db_path=db_path)
+    return res["success"]
 
 
 def create_session(session_name: str, session_date: str = None, db_path: str = None) -> int:

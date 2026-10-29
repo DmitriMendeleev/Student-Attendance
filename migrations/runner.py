@@ -19,10 +19,12 @@ DEFAULT_DB_PATH = os.path.join(PROJECT_ROOT, "attendance.db")
 # Registered migrations list in execution order
 from migrations import migration_001
 from migrations import migration_002
+from migrations import migration_003
 
 MIGRATIONS = [
     migration_001,
     migration_002,
+    migration_003,
 ]
 
 
