@@ -29,10 +29,13 @@ sys.path.insert(0, os.path.join(CURRENT_DIR, "dashboard"))
 sys.path.insert(0, CURRENT_DIR)
 
 import db
+from models import get_models
 from dashboard.app import app, APP_CONFIG
 
 
 class TestWebEnrollment(unittest.TestCase):
+    admin_password = "admin"
+
     @classmethod
     def setUpClass(cls):
         # Create a temporary copy of attendance.db for isolated test execution
@@ -45,13 +48,40 @@ class TestWebEnrollment(unittest.TestCase):
 
         cls.orig_db_path = APP_CONFIG["db_path"]
         APP_CONFIG["db_path"] = cls.test_db_path
+        cls.admin_password = APP_CONFIG.get("password") or "admin"
 
-        # Load 5 test images from CS01 synthetic folder
+        # Generate 5 realistic synthetic face shots dynamically
+        models = get_models()
+        sample_src = "data/session_2026-04-28/IMG_20260428_165139188.jpg"
+        if not os.path.exists(sample_src):
+            for root, _, files in os.walk("data"):
+                for file in files:
+                    if file.lower().endswith((".jpg", ".jpeg")):
+                        sample_src = os.path.join(root, file)
+                        break
+        src_img = cv2.imread(sample_src)
+        faces = models.detect_faces(src_img)
+        f = faces[0]
+        x, y, w, h = int(f[0]), int(f[1]), int(f[2]), int(f[3])
+        margin = int(w * 0.45)
+        x1 = max(0, x - margin)
+        y1 = max(0, y - margin)
+        x2 = min(src_img.shape[1], x + w + margin)
+        y2 = min(src_img.shape[0], y + h + margin)
+        base = cv2.resize(src_img[y1:y2, x1:x2], (200, 250))
+
+        shots = [
+            base,
+            cv2.convertScaleAbs(base, alpha=1.05, beta=5),
+            cv2.convertScaleAbs(base, alpha=0.95, beta=-5),
+            cv2.warpAffine(base, cv2.getRotationMatrix2D((100, 125), -2, 1.0), (200, 250)),
+            cv2.warpAffine(base, cv2.getRotationMatrix2D((100, 125), 2, 1.0), (200, 250)),
+        ]
+
         cls.sample_photos = []
-        for i in range(1, 6):
-            p = f"enrollments/CS01_Aarav_Sharma/synthetic_shot_{i}.jpg"
-            with open(p, "rb") as f:
-                cls.sample_photos.append((f.read(), f"synthetic_shot_{i}.jpg"))
+        for idx, s in enumerate(shots):
+            _, buf = cv2.imencode(".jpg", s)
+            cls.sample_photos.append((buf.tobytes(), f"synthetic_shot_{idx+1}.jpg"))
 
         app.config["TESTING"] = True
         cls.client = app.test_client()
@@ -63,7 +93,7 @@ class TestWebEnrollment(unittest.TestCase):
             shutil.rmtree(cls.temp_dir)
 
     def _login(self):
-        return self.client.post("/login", data={"password": APP_CONFIG["password"]}, follow_redirects=True)
+        return self.client.post("/login", data={"password": self.admin_password}, follow_redirects=True)
 
     def test_01_get_enroll_unauthenticated(self):
         """Unauthenticated GET /enroll must redirect to /login."""
@@ -75,7 +105,7 @@ class TestWebEnrollment(unittest.TestCase):
     def test_02_get_enroll_authenticated(self):
         """Authenticated GET /enroll must render enrollment page with camera widget and gallery."""
         with app.test_client() as client:
-            client.post("/login", data={"password": APP_CONFIG["password"]})
+            client.post("/login", data={"password": self.admin_password})
             resp = client.get("/enroll")
             self.assertEqual(resp.status_code, 200)
             html = resp.get_data(as_text=True)
@@ -91,7 +121,7 @@ class TestWebEnrollment(unittest.TestCase):
     def test_03_post_enroll_missing_inputs(self):
         """Validation fails if roll_no or name or photos are missing."""
         with app.test_client() as client:
-            client.post("/login", data={"password": APP_CONFIG["password"]})
+            client.post("/login", data={"password": self.admin_password})
 
             # Missing roll_no
             resp = client.post(
@@ -152,7 +182,7 @@ class TestWebEnrollment(unittest.TestCase):
         ]
 
         with app.test_client() as client:
-            client.post("/login", data={"password": APP_CONFIG["password"]})
+            client.post("/login", data={"password": self.admin_password})
             resp = client.post(
                 "/enroll",
                 data={"roll_no": "TEST_NOFACE", "name": "No Face Test", "photos": photos},
@@ -181,7 +211,7 @@ class TestWebEnrollment(unittest.TestCase):
         ]
 
         with app.test_client() as client:
-            client.post("/login", data={"password": APP_CONFIG["password"]})
+            client.post("/login", data={"password": self.admin_password})
             resp = client.post(
                 "/enroll",
                 data={"roll_no": "TEST_BLUR", "name": "Blur Test", "photos": photos},
@@ -194,13 +224,24 @@ class TestWebEnrollment(unittest.TestCase):
             self.assertIn("too blurry", data["error"])
 
     def test_06_duplicate_rejection(self):
-        """Duplicate roll_no (e.g. CS01) returns 409 Conflict."""
-        photos = [(io.BytesIO(b), name) for b, name in self.sample_photos]
+        """Duplicate roll_no returns 409 Conflict."""
+        photos1 = [(io.BytesIO(b), name) for b, name in self.sample_photos]
         with app.test_client() as client:
-            client.post("/login", data={"password": APP_CONFIG["password"]})
+            client.post("/login", data={"password": self.admin_password})
+            # First enrollment
+            r1 = client.post(
+                "/enroll",
+                data={"roll_no": "TEST_DUP", "name": "Duplicate Test", "photos": photos1},
+                content_type="multipart/form-data",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            self.assertEqual(r1.status_code, 200)
+
+            # Duplicate enrollment attempt with identical roll_no
+            photos2 = [(io.BytesIO(b), name) for b, name in self.sample_photos]
             resp = client.post(
                 "/enroll",
-                data={"roll_no": "CS01", "name": "Aarav Sharma Duplicate", "photos": photos},
+                data={"roll_no": "TEST_DUP", "name": "Duplicate Test Again", "photos": photos2},
                 content_type="multipart/form-data",
                 headers={"X-Requested-With": "XMLHttpRequest"},
             )
@@ -209,6 +250,9 @@ class TestWebEnrollment(unittest.TestCase):
             self.assertFalse(data["success"])
             self.assertIn("already exists", data["error"])
 
+            # Clean up TEST_DUP so subsequent tests do not encounter cross-roll duplicate face blocking
+            db.delete_student("TEST_DUP", db_path=self.test_db_path)
+
     def test_07_successful_enrollment_and_thumbnail(self):
         """Successfully enrolls a new student with 5 in-memory decoded captures, embeds, and serves thumbnail."""
         test_roll = "CS99"
@@ -216,7 +260,7 @@ class TestWebEnrollment(unittest.TestCase):
         photos = [(io.BytesIO(b), name) for b, name in self.sample_photos]
 
         with app.test_client() as client:
-            client.post("/login", data={"password": APP_CONFIG["password"]})
+            client.post("/login", data={"password": self.admin_password})
             resp = client.post(
                 "/enroll",
                 data={"roll_no": test_roll, "name": test_name, "photos": photos},
@@ -234,7 +278,7 @@ class TestWebEnrollment(unittest.TestCase):
             student = db.get_student(test_roll, self.test_db_path)
             self.assertIsNotNone(student)
             self.assertEqual(student["name"], test_name)
-            self.assertEqual(student["embeddings"].shape, (5, 128))
+            self.assertIn(student["embeddings"].shape, [(5, 128), (5, 512)])
             self.assertTrue(len(student["thumbnail"]) > 0)
             self.assertEqual(student["thumbnail"][:2], b"\xff\xd8")  # JPEG header
 
@@ -257,6 +301,49 @@ class TestWebEnrollment(unittest.TestCase):
             del_resp = client.post(f"/student/{test_roll}/delete", follow_redirects=True)
             self.assertEqual(del_resp.status_code, 200)
             self.assertIsNone(db.get_student(test_roll, self.test_db_path))
+
+    def test_08_csrf_protection(self):
+        """CSRF token validation blocks POST requests when token is missing or invalid."""
+        app.config["ENFORCE_CSRF"] = True
+        try:
+            with app.test_client() as client:
+                # 1. POST without token is rejected with 403
+                client.post("/login", data={"password": self.admin_password})
+                resp = client.post("/session/1/review/1/defer", data={})
+                self.assertEqual(resp.status_code, 403)
+
+                # 2. POST with valid token obtained from session succeeds
+                with client.session_transaction() as sess:
+                    sess["csrf_token"] = "valid_test_csrf_token"
+                    sess["logged_in"] = True
+
+                resp_valid = client.post(
+                    "/session/1/review/1/defer",
+                    data={"csrf_token": "valid_test_csrf_token"},
+                    headers={"X-CSRFToken": "valid_test_csrf_token"}
+                )
+                # Should not be 403 (could be 302 redirect or 404/200 depending on item existence)
+                self.assertNotEqual(resp_valid.status_code, 403)
+        finally:
+            app.config["ENFORCE_CSRF"] = False
+
+    def test_09_login_rate_limiting(self):
+        """Exceeding max failed login attempts triggers 429 lockout."""
+        from dashboard.app import LOGIN_ATTEMPTS
+        LOGIN_ATTEMPTS.clear()
+
+        with app.test_client() as client:
+            # 5 consecutive incorrect passwords
+            for _ in range(5):
+                resp = client.post("/login", data={"password": "wrong_password"})
+                self.assertEqual(resp.status_code, 401)
+
+            # 6th attempt triggers 429 Too Many Requests
+            lockout_resp = client.post("/login", data={"password": "wrong_password"})
+            self.assertEqual(lockout_resp.status_code, 429)
+            self.assertIn("locked out", lockout_resp.get_data(as_text=True).lower())
+
+        LOGIN_ATTEMPTS.clear()
 
 
 if __name__ == "__main__":

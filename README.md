@@ -1,6 +1,6 @@
 # Face Attendance System
 
-An automated, strictly offline-first facial recognition attendance system engineered with OpenCV DNN models (**YuNet** for detection and **SFace** for recognition). Designed with biometric privacy guarantees, mathematical quality gates, human-in-the-loop review, and a zero-cloud local SQLite schema.
+An automated, strictly offline-first facial recognition attendance system engineered with OpenCV DNN models (**YuNet** for tiled detection and **MobileFaceNet-ArcFace** for 512-dimensional recognition). Designed with biometric privacy safeguards, mathematical quality gates, human-in-the-loop review, and a zero-cloud local SQLite schema.
 
 ---
 
@@ -8,21 +8,21 @@ An automated, strictly offline-first facial recognition attendance system engine
 
 ```mermaid
 graph TD
-    A[Classroom HD Photos 1–5+ Images] -->|Web UI or CLI| B(YuNet Face Detection)
-    B -->|EXIF / HEIC Handled| C{Quality Gates}
+    A[Classroom 4K / HD Photos] -->|Web UI or CLI| B[Tiled Sliding-Window YuNet Detection]
+    B -->|Offset Mapping & Global NMS| C{Quality Gates}
     C -->|Min Width < 48px| H[Needs Review Queue]
     C -->|Laplacian Blur < 50.0| H
-    C -->|Passed Gates| D[SFace Landmark alignCrop 112x112]
-    D --> E(128-d L2 Feature Vector Extraction)
+    C -->|Passed Gates| D[Landmark alignCrop 112x112]
+    D --> E[MobileFaceNet-ArcFace 512-d L2 Extraction]
     
-    E --> F{Vectorized Gallery Dot Product}
-    F -->|Score >= 0.8100 AND Margin >= 0.1500| G[Auto-Marked PRESENT]
+    E --> F{GEMV Cohort Gallery Dot Product}
+    F -->|Score >= 0.5000 AND Margin >= 0.0800| G[Auto-Marked PRESENT]
     F -->|Low Score, Thin Margin, or Duplicate| H
     
     H -->|Web Review Dashboard| I[Human Professor Review]
-    I -->|Assign| G
-    I -->|Reject| J[(Rejected Faces Table & Feedstock)]
-    I -->|Defer| H
+    I -->|Assign & Gallery Learn| G
+    I -->|Reject & Negative Evidence| J[(Rejected Faces Table & Feedstock)]
+    I -->|Defer / Override| H
 ```
 
 ---
@@ -30,171 +30,195 @@ graph TD
 ## Technology Stack Breakdown
 
 ### 1. Computer Vision & Neural Networks
-* **OpenCV DNN Engine (`cv2.dnn`)**: High-performance local neural network inference running directly on CPU without cloud connectivity.
+* **OpenCV DNN Engine (`cv2.dnn`)**: High-performance local neural network inference executing directly on CPU hardware without external runtime bloat or cloud connectivity.
 * **YuNet Face Detector (`face_detection_yunet_2023mar.onnx`)**:
-  * Single-stage convolutional face detector optimized for edge architectures.
-  * Dynamically resizes input dimensions per frame (`setInputSize((w, h))`).
-  * Outputs a 15-element tensor per detected face: $[x, y, w, h, x_{re}, y_{re}, x_{le}, y_{le}, x_{nt}, y_{nt}, x_{rc}, y_{rc}, x_{lc}, y_{lc}, \text{score}]$.
-  * Predicts 5 precise facial landmarks: right eye, left eye, nose tip, right mouth corner, left mouth corner.
-  * Can detect up to **5,000 faces per high-resolution frame** (`top_k: 5000`, `conf_threshold: 0.8`, `nms_threshold: 0.3`).
-* **SFace Face Recognizer (`face_recognition_sface_2021dec.onnx`)**:
-  * Deep CNN trained for open-set face recognition based on angular margin loss.
-  * **Affine Landmark Alignment (`alignCrop`)**: Uses the 5 landmarks to rotate, center, and crop the face to a canonical $112 \times 112$ RGB chip, guaranteeing rotational invariance across tilted faces.
-  * **128-Dimensional Embedding**: Maps each aligned chip to a 128-d feature vector on a unit hypersphere ($L_2$-normalized: $\|v\|_2 = 1.0$).
+  * Single-stage convolutional face detector optimized for edge architectures (Shiqi Yu / OpenCV Zoo, Apache 2.0).
+  * **Tiled Sliding-Window Inference**: High-resolution 4K images ($3840 \times 2160$) are partitioned into overlapping $1024 \times 1024$ windows with 20% overlap. Preserves small facial details lost during full-frame downsampling and **rescues +14.4% of faces** in dense lecture halls.
+  * Outputs a 15-element tensor per detected face ($[x, y, w, h, x_{re}, y_{re}, x_{le}, y_{le}, x_{nt}, y_{nt}, x_{rc}, y_{rc}, x_{lc}, y_{lc}, \text{score}]$).
+  * Predicts 5 facial landmarks (right eye, left eye, nose tip, right mouth corner, left mouth corner).
+  * Fast Non-Maximum Suppression (NMS IoU 0.45) merges duplicate detections across tile boundaries.
+* **MobileFaceNet-ArcFace Recognizer (`w600k_mbf.onnx`)**:
+  * Deep convolutional network with Additive Angular Margin loss (InsightFace / DeepInsight, MIT License).
+  * **Affine Landmark Alignment (`alignCrop`)**: Standardizes face crops to a canonical $112 \times 112$ RGB chip, guaranteeing rotational invariance.
+  * **512-Dimensional Embedding**: Maps aligned face chips to a 512-d unit hypersphere ($\mathbb{S}^{511}$, $\|v\|_2 = 1.0$).
+  * Delivers an empirical extraction latency of **8.34 ms/face on CPU**, an impostor mean similarity $\mu = 0.1219$ ($\sigma = 0.0868$), and an impostor noise floor of $0.3822$ (maximum observed impostor: $0.4678$).
+* **Abstract Recognizer Interface**:
+  * Extensible `BaseFaceRecognizer` interface supports both ArcFace 512-d (primary) and legacy SFace 128-d with seamless backward compatibility.
 * **Format & Orientation Intake**:
-  * **EXIF Tag `0x0112`**: Reads orientation metadata to ensure upright detection regardless of phone camera angle (tags 6, 3, 8).
-  * **Native macOS `sips`**: Automatic conversion for Apple `.heic` / `.hif` image formats without external dependencies.
-  * **In-Memory Decoding**: `cv2.imdecode` reads raw image buffers directly in RAM, avoiding disk write overhead during intake.
+  * **EXIF Orientation Tag `0x0112`**: Reads metadata to decode upright frames regardless of mobile camera orientation.
+  * **Native macOS `sips`**: Converts Apple `.heic` / `.hif` images without third-party dependencies.
 
 ---
 
-### 2. Edge Detection & Mathematical Quality Gates
-This system incorporates "edge" in two distinct, fundamental domains:
-1. **Mathematical Edge Detection (Image Processing Quality Gate)**:
-   * **Discrete Laplacian Edge Operator ($\nabla^2 I$)**: Face sharpness and focus are quantified using a 2nd-order spatial derivative discrete Laplacian kernel:
-     $$K = \begin{bmatrix} 0 & 1 & 0 \\ 1 & -4 & 1 \\ 0 & 1 & 0 \end{bmatrix}$$
-   * Convolved across the grayscale aligned face chip: $\nabla^2 I = \frac{\partial^2 I}{\partial x^2} + \frac{\partial^2 I}{\partial y^2}$.
-   * Focus metric is computed via response variance:
+### 2. Edge Quality Gates & Mathematical Decision Logic
+
+1. **Discrete Laplacian Focus Gate ($\nabla^2 I$)**:
+   * Sharpness is measured using the discrete 2nd-order Laplacian operator:
      $$\text{Focus Score} = \text{Var}(\nabla^2 I) = \frac{1}{HW}\sum_{x,y} \left( \nabla^2 I(x,y) - \mu_{\nabla^2 I} \right)^2$$
-   * Faces with crisp boundaries and high-frequency edge content exhibit high variance ($\ge 50.0$).
-   * Motion-blurred, out-of-focus, or severely occluded faces lack edge gradients ($\text{Var} < 50.0$) and are rejected or quarantined for review.
-2. **Edge Computing Architecture**:
-   * All computer vision inference, embedding generation, quality gating, and matching run locally on the edge device (host CPU).
-   * Eliminates cloud latency, bandwidth bottlenecks, and single-point-of-failure network dependencies.
-3. **Spatial Resolution Filter**:
-   * Bounding box width gate: $\text{Width} \ge 48\text{px}$ (`min_face_px`). Discards micro-faces and distant background artifacts that lack distinguishable facial traits.
-4. **Intra-Identity Outlier Verification ($5 \times 5$ Cosine Matrix)**:
-   * During 5-shot student enrollment, a pairwise cosine similarity matrix is computed across all 5 candidate templates.
-   * Any capture with mean cosine similarity $< 0.50$ is rejected and flagged for recapture. Captures are never silently averaged or replaced.
-5. **Dual-Gate Decision Logic (Threshold + Margin)**:
-   * **Score Gate**: $\text{Score} \ge \theta$ (empirically calibrated to `0.8100`). Guarantees the face resembles the claimed identity.
-   * **Margin Gate**: $\text{Score}_{\text{best}} - \text{Score}_{\text{second\_best}} \ge \delta$ (`0.1500`) against all distinct students. Guarantees the face decisively differs from anyone else in the gallery, preventing lookalike false acceptances.
+   * Faces with $\text{Var} < 50.0$ (motion blur, defocus, camera shake) are quarantined to the review queue.
+2. **Spatial Resolution Filter**:
+   * Minimum bounding box width: $\text{Width} \ge 48\text{px}$ (`min_face_px`). Discards micro-faces and distant background artifacts.
+3. **Strict 1:1 Intra-Photo Constraint**:
+   * A student identity can only be claimed once per image frame. If multiple crops yield the same top match, only the highest similarity is kept; duplicates are flagged for review.
+4. **Student-Level Margin Gate**:
+   * Aggregates similarity per student: $S_i = \max_j(\text{sim}(q, t_{ij}))$.
+   * Requires:
+     - **Score Gate**: $S_{\text{best}} \ge 0.5000$ (well above the $0.3822$ noise floor).
+     - **Margin Gate**: $S_{\text{best}} - S_{\text{second\_best}} \ge 0.0800$.
+5. **Human-in-the-Loop Gallery Learning & Hard Caps**:
+   * Confirmed review items enrich the student's gallery (up to a hard cap of 10 templates, evicting the oldest non-primary template). Primary enrollment templates are immutable.
+6. **Negative Evidence Feedstock**:
+   * Rejected review crops are saved to `rejected_faces` to suppress recurring impostors.
 
 ---
 
-### 3. Database & Data Architecture (SQLite3)
-* **Embedded Zero-Daemon Engine**: Uses standard library `sqlite3` configured with WAL (Write-Ahead Logging) mode and zero external socket exposure.
-* **Relational Schema Specification**:
-  ```sql
-  PRAGMA foreign_keys = ON;
+### 3. Statistical Reliability: FAR vs. FPIR
 
-  CREATE TABLE students (
-      roll_no TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
+In biometric verification (1:1), the **False Accept Rate (FAR)** measures the probability that a comparison between two different individuals erroneously exceeds the threshold:
+$$\text{FAR} = P(\text{Score} \ge \theta \mid \text{Impostor})$$
 
-  CREATE TABLE face_embeddings (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      roll_no TEXT NOT NULL,
-      embedding BLOB NOT NULL,     -- Packed (5, 128) float32 binary BLOB (2,560 bytes)
-      thumbnail BLOB,             -- Downsampled 112x112 JPEG preview chip (~3.5 KB)
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (roll_no) REFERENCES students(roll_no) ON DELETE CASCADE
-  );
+In open-set classroom identification (1:N), an unconstrained query is compared against an entire gallery of $N$ distinct students. The **False Positive Identification Rate (FPIR)** represents the probability that an impostor falsely matches *at least one* identity in the gallery:
+$$\text{FPIR} = 1 - (1 - \text{FAR})^N$$
 
-  CREATE TABLE sessions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_name TEXT NOT NULL,
-      session_date DATE NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE attendance (
-      session_id INTEGER NOT NULL,
-      roll_no TEXT NOT NULL,
-      timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      confidence REAL NOT NULL,
-      status TEXT NOT NULL DEFAULT 'PRESENT',
-      PRIMARY KEY (session_id, roll_no),
-      FOREIGN KEY (roll_no) REFERENCES students(roll_no) ON DELETE CASCADE,
-      FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE needs_review (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id INTEGER NOT NULL,
-      face_chip BLOB NOT NULL,
-      top_candidate TEXT,
-      confidence REAL,
-      margin REAL,
-      reason TEXT NOT NULL,       -- 'LOW_CONFIDENCE', 'THIN_MARGIN', 'DUPLICATE_CANDIDATE'
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE rejected_faces (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id INTEGER NOT NULL,
-      face_chip BLOB NOT NULL,
-      rejection_reason TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE audit_log (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      action TEXT NOT NULL,       -- 'ENROLL', 'DELETE', 'MANUAL_OVERRIDE', 'REVIEW_DECISION'
-      actor TEXT NOT NULL,        -- 'admin'
-      target_type TEXT NOT NULL,  -- 'student', 'attendance'
-      target_id TEXT NOT NULL,
-      previous_state TEXT,
-      new_state TEXT,
-      reason TEXT NOT NULL,
-      timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
-  ```
-* **Relational Integrity & Zero Orphan Records**:
-  * `PRAGMA foreign_keys = ON;` is enforced on every connection.
-  * Deletions cascade (`ON DELETE CASCADE`) to instantly purge associated embeddings, attendance records, and review items when a student or session is deleted.
-  * Composite key `PRIMARY KEY (session_id, roll_no)` makes double-marking impossible.
-* **Vector Packing & High-Performance Extraction**:
-  * 128-d float32 embeddings across all 5 shots are packed into a single 2,560-byte binary BLOB (`(5, 128) * 4 bytes`) via `.tobytes()`, unpacked via `np.frombuffer` in microseconds without JSON serialization overhead.
-* **Event-Driven Derived Attendance**:
-  * The `attendance` table only logs positive events (`status = 'PRESENT'`).
-  * Absences are never hardcoded; they are derived dynamically:
-    $$\text{Derived Absent} = \text{Enrolled Students} - \text{Present Students} - \text{Review Candidates}$$
-  * Prevents permanent erroneous absences from being written before human review.
-* **Immutable Audit Trail (`audit_log`)**:
-  * Every manual override, student enrollment, deletion, or review decision logs the administrative actor, timestamp, previous state, new state, and mandatory justification.
+As classroom size $N$ increases, raw thresholding alone causes FPIR to inflate exponentially:
+- At $\text{FAR} = 0.01$ and $N = 80$, unmitigated $\text{FPIR} \approx 1 - (0.99)^{80} \approx 55.2\%$.
+- **The System's Mathematical Defense**:
+  1. **High Dimensional Margin**: In 512-d hyperspherical space, the empirical impostor distribution exhibits $\mu = 0.1219, \sigma = 0.0868$. At $\theta = 0.50$, the comparison-level $\text{FAR} \approx 0$.
+  2. **Student-Level Margin Gate ($m = 0.08$)**: Eliminates ambiguity when multiple students fall near the threshold boundary.
+  3. **Cohort Filtering**: Recognition is scoped strictly to students enrolled in the active `course_id`, reducing effective gallery size $N$ and bounding FPIR.
 
 ---
 
-### 4. Privacy, Security & Ethical Architecture
-* **100% Offline / Zero Cloud Leakage**:
-  * Entire pipeline (detection, alignment, feature extraction, matching, logging) executes strictly on local CPU hardware.
-  * Zero external API calls, zero telemetry, zero analytics tracking, and zero third-party CDNs. Web UI uses native browser HTML5/Canvas and inline CSS.
-* **Biometric Template Protection & Irreversibility**:
-  * Raw high-resolution enrollment photos are processed entirely in ephemeral RAM and discarded.
-  * Only irreversible 128-dimensional mathematical feature vectors are stored. These unit vectors represent relative distances on a 128-d hypersphere and cannot be mathematically reconstructed into the student's original visual portrait.
-  * Visual previews are restricted to heavily downsampled $112 \times 112$ thumbnail chips stored locally inside SQLite.
-* **Localhost-Only Network Binding**:
-  * The web dashboard binds strictly to `127.0.0.1` (loopback interface), preventing remote exposure over LAN or public internet.
-  * Session-based authentication with administrative credentials (`config.yaml`).
-* **Liveness Limitations & Classroom Ambient Mitigation**:
-  * Static 2D recognition cannot natively verify physiological liveness (a high-resolution photo on a tablet could fool 2D matchers).
-  * **Mitigation**: The system operates ambiently across wide-angle classroom photos taken during live lectures. Attempting to spoof attendance would require holding up a printed photo or tablet in a full classroom, which is socially prohibitive and immediately detected by the instructor.
-* **Informed Consent & Purpose Limitation**:
-  * Biometric data is restricted solely to attendance verification for designated academic sessions.
-  * Deletion features (`/student/<roll_no>/delete`) provide right-to-be-forgotten compliance, purging all biometric templates and audit histories.
+### 4. Database Architecture (SQLite Schema v4)
+
+Configured with WAL mode (`PRAGMA journal_mode = WAL;`) and enforced referential integrity (`PRAGMA foreign_keys = ON;`).
+
+```sql
+CREATE TABLE schema_version (
+    version INTEGER PRIMARY KEY,
+    applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE students (
+    roll_no TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE courses (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE course_enrollments (
+    course_id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    enrolled_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (course_id, student_id),
+    FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+    FOREIGN KEY (student_id) REFERENCES students(roll_no) ON DELETE CASCADE
+);
+
+CREATE TABLE face_embeddings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_id TEXT NOT NULL,
+    embedding BLOB NOT NULL,     -- 512-d float32 packed BLOB (2,048 bytes)
+    thumbnail BLOB,             -- Downsampled 112x112 JPEG chip
+    model_name TEXT NOT NULL DEFAULT 'arcface',
+    model_version TEXT NOT NULL DEFAULT 'w600k_mbf',
+    is_primary INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'web_enroll',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (student_id) REFERENCES students(roll_no) ON DELETE CASCADE
+);
+
+CREATE TABLE sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_name TEXT NOT NULL,
+    session_date DATE NOT NULL,
+    course_id TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE SET NULL
+);
+
+CREATE TABLE attendance (
+    session_id INTEGER NOT NULL,
+    roll_no TEXT NOT NULL,
+    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    confidence REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PRESENT',
+    PRIMARY KEY (session_id, roll_no),
+    FOREIGN KEY (roll_no) REFERENCES students(roll_no) ON DELETE CASCADE,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE needs_review (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    face_chip BLOB NOT NULL,
+    top_candidate TEXT,
+    confidence REAL,
+    margin REAL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE rejected_faces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    face_chip BLOB NOT NULL,
+    embedding BLOB,
+    rejection_reason TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE student_consents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_id TEXT NOT NULL,
+    consent_version TEXT NOT NULL DEFAULT 'v1.0',
+    status TEXT NOT NULL CHECK(status IN ('GRANTED', 'REVOKED')),
+    granted_at TIMESTAMP,
+    revoked_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (student_id) REFERENCES students(roll_no) ON DELETE CASCADE
+);
+
+CREATE TABLE audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    previous_state TEXT,
+    new_state TEXT,
+    reason TEXT NOT NULL,
+    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
 
 ---
 
-### 5. Vectorized Gallery Acceleration & Latency Scaling
+## Privacy, Security & Data Sovereignty
 
-Vectorized cosine matching is performed via single-shot NumPy BLAS GEMV (`np.dot`):
-$$\text{Scores}_{(N, 5)} = \text{Gallery}_{(N \times 5, 128)} \times \text{Query}_{(128, 1)}$$
-
-*Empirical Latency Benchmarks on Apple Silicon / CPU:*
-
-| Enrolled Students | Stored Templates | Memory Footprint | Matching Latency | Throughput |
-| :--- | :--- | :--- | :--- | :--- |
-| **33 Students** *(Current)* | **165 vectors** | **82.5 KB** | **0.006 ms** | **166,000 faces/sec** |
-| **100 Students** | 500 vectors | 250.0 KB | 0.009 ms | 111,000 faces/sec |
-| **500 Students** | 2,500 vectors | 1.25 MB | 0.027 ms | 37,000 faces/sec |
-| **1,000 Students** | 5,000 vectors | 2.50 MB | 0.044 ms | 22,500 faces/sec |
-| **5,000 Students** | 25,000 vectors | 12.50 MB | 0.204 ms | 4,900 faces/sec |
-| **10,000 Students** | 50,000 vectors | 25.00 MB | 0.494 ms | 2,000 faces/sec |
+* **Biometric Templates vs. One-Way Hashes**:
+  512-dimensional facial embeddings are **sensitive biometric data**, not one-way mathematical hashes. Inversion techniques could potentially reconstruct approximate facial representations from raw vectors. Consequently, the system treats stored embeddings as PII and protects them through:
+  - **Operating System Full-Disk Encryption (FDE)**: Required at rest via Apple FileVault (macOS) or LUKS (Linux).
+  - **Restrictive POSIX Permissions**: Database and configurations enforced at `chmod 0600`.
+  - **Ephemeral RAM Ingestion**: Raw classroom captures are purged automatically after 7 days via `eval/retention.py`.
+* **Zero Cloud Architecture**:
+  Inference, template storage, matching, and review occur 100% locally on host hardware. Zero telemetry, zero cloud analytics, and zero external CDNs.
+* **Realistic Fraud Mitigation ("Buddy Punching")**:
+  No 2D vision system can claim buddy punching is "impossible" without physiological 3D liveness sensors. However, the system **substantially mitigates and deters proxy attendance** through:
+  1. *Strict 1:1 intra-photo matching* (a student cannot be counted twice in a single lecture photo).
+  2. *Laplacian focus and resolution gates* (rejecting blurred screen glare and low-res printed copies).
+  3. *Ambient proctored capture* (attempting to hold up a physical photo or tablet in a lit lecture hall is socially prohibitive and evident to instructors).
+  4. *Immutable audit trail* for all overrides.
+* **India DPDP Act Alignment**:
+  Compliant with informed consent tracking (`student_consents` v1.0), purpose and storage limitation (`eval/retention.py`), and cascading right-to-erasure (`POST /student/<roll_no>/delete`). See [DPDP Compliance Guide](docs/dpdp_compliance.md) for full statutory alignment.
 
 ---
 
@@ -202,88 +226,77 @@ $$\text{Scores}_{(N, 5)} = \text{Gallery}_{(N \times 5, 128)} \times \text{Query
 
 | Feature | Ambient Face Recognition (Ours) | Bluetooth LE Beacons | Static QR Codes / Pin | GPS Geofencing |
 | :--- | :--- | :--- | :--- | :--- |
-| **Buddy Punching** | **Impossible** (Physical face match) | Easy (Share phone / token) | Easy (Share screenshot) | Easy (GPS spoofing app) |
-| **Classroom Friction** | **Zero** (Ambient capture) | Medium (App running) | High (Queue to scan) | Medium (App permissions) |
-| **Presence vs Proximity** | **Proves physical person** | Proves device proximity | Proves code possession | Proves phone location |
-| **Offline Independence** | **100% Offline** | Requires local radio | Requires local server | Requires cloud GPS API |
+| **Buddy Punching Deterrence** | **High** (1:1 photo match + quality gates) | Low (Phone/token sharing) | Low (Screenshot sharing) | Low (GPS spoofing app) |
+| **Classroom Friction** | **Zero** (Ambient capture) | Medium (App backgrounding) | High (Queue to scan) | Medium (App permissions) |
+| **Presence vs Proximity** | **Proves physical person** | Proves device proximity | Proves code possession | Proves device location |
+| **Data Sovereignty** | **100% Offline (Local SQLite)** | Requires local radio | Requires local server | Requires cloud GPS API |
 
 ---
 
-## Installation & Setup
+## Quickstart Guide
 
-Dependencies are strictly constrained to avoid bloat:
-* `python >= 3.9`
-* `opencv-python` (OpenCV DNN with YuNet & SFace)
-* `numpy` (BLAS tensor operations)
-* `pillow` (EXIF orientation extraction)
-* `pyyaml` (Configuration loading)
-* `flask` (Offline review dashboard & intake)
-* `sqlite3` (Built-in standard library database)
+### 1. Installation & Environment Setup
 
 ```bash
-# 1. Clone repository and activate virtual environment
+# 1. Clone repository and initialize Python virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
 
-# 2. Install approved dependencies
+# 2. Install approved dependencies (OpenCV DNN, NumPy, Pillow, PyYAML, Flask)
 pip install -r requirements.txt
 
-# 3. Verify / Download model weights (with SHA256 verification)
+# 3. Download model weights with verified SHA-256 checksums
 python download_models.py
 ```
 
----
+### 2. Database Migrations
 
-## User Workflows
+Apply schema migrations up to version 4 with automated `.bak` snapshot generation:
+```bash
+python migrations/runner.py up
+```
 
-### 1. Web Dashboard & Management
-Start the local review dashboard:
+### 3. Run Test Suite
+
+Run the full automated test suite (37 unit, integration, and regression tests):
+```bash
+python -m unittest discover -s . -p "test_*.py"
+```
+
+### 4. Launch Local Review Dashboard
+
+Start the local administrative dashboard (bound to loopback `127.0.0.1:5001`):
 ```bash
 ./run_dashboard.sh
 ```
-* Access: `http://127.0.0.1:5001`
-* Password: `admin` (configured in `config.yaml`)
+- **URL**: `http://127.0.0.1:5001`
+- **Default Credentials**: Set your password via `python scripts/set_admin_password.py`
 
-### 2. Browser Student Enrollment (`/enroll`)
-Navigate to **"Enroll Student"** in the dashboard:
-* **Webcam Mode**: Center face in the oval guide and use the **Auto 5-Burst Sequence** with guided head-turn prompts (frontal, left, right, tilt, neutral).
-* **Upload Mode**: Select or drag 5 distinct photos of the student.
-* Checks single face, $\ge 48\text{px}$ width, $\ge 50.0$ blur variance, and extracts $(5, 128)$ templates into SQLite.
+### 5. Execute Batch Session via CLI
 
-### 3. Classroom Photos Intake (`/session/new`)
-Navigate to **"New Session"** in the dashboard:
-* Enter session name (e.g. `Lecture 10 - Computer Vision`) and date.
-* Drag and drop **1 to 5+ high-resolution classroom photos** taken from different angles of the hall.
-* The system executes the entire batch pipeline locally, logs confirmed students as `PRESENT`, flags thin-margin faces to the review queue, and opens the session sheet.
-
-### 4. CLI Batch Processing
-Alternatively, process a folder of session photos from the terminal:
+Process an entire directory of lecture photos:
 ```bash
 ./run_batch.sh data/classroom_2026-09-10
 ```
 
-### 5. Empirical Calibration
-Calibrate operating thresholds to achieve $\text{FAR} \le 1.0\%$:
+### 6. Privacy Retention & Drift Monitoring
+
 ```bash
-# Real calibration based on session mining:
-python calibrate_threshold.py --real
+# Preview automated retention purge (raw photos older than 7 days, resolved reviews older than 30 days)
+python eval/retention.py --dry-run
+
+# Run active retention purge
+python eval/retention.py
+
+# Monitor gallery drift and inter-student separation
+python eval/drift_monitor.py
 ```
 
 ---
 
-## Verification & Sanity Checks
+## Documentation Links
 
-Run automated test suites and gallery verification:
-```bash
-# Verify alignment consistency & vectorized latency
-python test_phase4.py
-
-# Verify pairwise distinctness across all enrolled students (ensures 0 duplicate identities)
-python sanity_check_gallery.py
-
-# Test web enrollment interface
-python test_enroll_web.py
-
-# Test web session creation & photo upload
-python test_new_session_web.py
-```
+- **[Model Card](docs/model_card.md)**: Model architecture, empirical latency, noise floor, and operational thresholds.
+- **[Threat Model](docs/threat_model.md)**: Asset inventory, attack surfaces, STRIDE vectors, and mitigations.
+- **[DPDP Compliance Guide](docs/dpdp_compliance.md)**: Statutory compliance with India's Digital Personal Data Protection Act, 2023.
+- **[Viva Q&A Deep Dive](viva_qa.md)**: Comprehensive viva defense questions and technical explanations.

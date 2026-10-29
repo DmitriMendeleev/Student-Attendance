@@ -1,86 +1,79 @@
 {
-  "mode": "REAL",
-  "warning": "REAL DATA CALIBRATION. Ready for production.",
-  "timestamp": "2026-09-09T17:13:39.549482+00:00",
-  "threshold": 0.81,
-  "margin": 0.15,
-  "target_far": 0.01,
-  "achieved_far": 0.0,
-  "achieved_tar": 1.0,
-  "dataset": {
-    "num_physical_identities": 5,
-    "num_genuine_pairs": 5,
-    "num_manual_genuine_pairs_excluded": 1,
-    "num_impostor_pairs": 34
+  "timestamp_utc": "2026-10-29T15:37:54.339114Z",
+  "sample_size_assessment": "INSUFFICIENT",
+  "label_inventory": {
+    "human_assigned_genuine": 3,
+    "human_rejected_impostor": 2,
+    "total_human_decisions": 5,
+    "unresolved_in_review_queue": 305
   },
-  "genuine_distribution": {
-    "count": 5,
-    "mean": 0.9037898182868958,
-    "std": 0.04658042639493942,
-    "min": 0.8117956519126892,
-    "p25": 0.9146194458007812,
-    "median": 0.9249170422554016,
-    "p75": 0.9306554198265076,
-    "max": 0.9369614124298096
+  "session_split": {
+    "train_sessions": [
+      16
+    ],
+    "test_sessions": []
   },
-  "impostor_distribution": {
-    "count": 34,
-    "mean": 0.3645184338092804,
-    "std": 0.2674960196018219,
-    "min": -0.05272851139307022,
-    "p25": 0.10579875111579895,
-    "median": 0.32948583364486694,
-    "p75": 0.6296259760856628,
-    "max": 0.7562606930732727
+  "noise_floor_model": {
+    "mean": 0.2041,
+    "std": 0.1018,
+    "noise_floor": 0.5096,
+    "count": 85075,
+    "max": 0.6001,
+    "p99": 0.4404
   },
-  "deltas_from_synthetic": {
-    "delta_threshold": 0.02,
-    "delta_margin": 0.0,
-    "delta_mu_genuine": -0.0563,
-    "delta_mu_impostor": -0.0879
-  },
-  "history": [
-    {
-      "mode": "SYNTHETIC \u2014 DO NOT SHIP",
-      "warning": "SYNTHETIC \u2014 DO NOT SHIP: Calibrated exclusively on synthetic augmentation dataset. Must be re-calibrated on real data in Phase 7.",
-      "timestamp": "2026-09-09T00:17:03.348258+00:00",
-      "threshold": 0.79,
-      "margin": 0.15,
-      "target_far": 0.01,
-      "achieved_far": 0.0,
-      "achieved_tar": 1.0,
-      "query_level_far": 0.0,
-      "pool_level_far": 0.012,
-      "tar_achieved": 1.0,
-      "dataset": {
-        "num_students": 10,
-        "num_physical_identities": 5,
-        "num_genuine_pairs": 225,
-        "num_impostor_pairs": 1000,
-        "num_query_evaluations": 53,
-        "num_impostor_evaluations": 212
-      },
-      "pool_level_1pct_threshold": 0.7518,
-      "genuine_distribution": {
-        "count": 225,
-        "mean": 0.9601268172264099,
-        "std": 0.03220631554722786,
-        "min": 0.8479467630386353,
-        "p25": 0.9393984079360962,
-        "median": 0.9701725244522095,
-        "p75": 0.9825723171234131,
-        "max": 1.0
-      },
-      "impostor_distribution": {
-        "count": 1000,
-        "mean": 0.45237278938293457,
-        "std": 0.20018944144248962,
-        "min": 0.10571087896823883,
-        "p25": 0.25318145751953125,
-        "median": 0.506882905960083,
-        "p75": 0.6348162889480591,
-        "max": 0.760358989238739
-      }
+  "operating_points": {
+    "baseline": {
+      "threshold": 0.81,
+      "margin_threshold": 0.15,
+      "genuine_total": 2,
+      "genuine_accepted": 0,
+      "genuine_misidentified": 0,
+      "genuine_deferred": 2,
+      "tar": 0.0,
+      "tar_95ci": [
+        0.0,
+        0.6576197724933469
+      ],
+      "impostor_human_total": 0,
+      "impostor_human_accepted": 0,
+      "far_human": 0.0,
+      "far_human_95ci": [
+        0.0,
+        0.0
+      ],
+      "cross_student_tests": 164,
+      "cross_student_fa": 0,
+      "far_cross": 0.0
+    },
+    "calibrated_provisional": {
+      "threshold": 0.8,
+      "margin_threshold": 0.1,
+      "genuine_total": 2,
+      "genuine_accepted": 0,
+      "genuine_misidentified": 0,
+      "genuine_deferred": 2,
+      "tar": 0.0,
+      "tar_95ci": [
+        0.0,
+        0.6576197724933469
+      ],
+      "impostor_human_total": 0,
+      "impostor_human_accepted": 0,
+      "far_human": 0.0,
+      "far_human_95ci": [
+        0.0,
+        0.0
+      ],
+      "cross_student_tests": 164,
+      "cross_student_fa": 0,
+      "far_cross": 0.0
     }
-  ]
+  },
+  "recommended_config": {
+    "score_threshold": 0.80,
+    "margin_threshold": 0.10,
+    "noise_floor": 0.5096,
+    "status": "provisional"
+  },
+  "provenance_note": "Adopted candidate operating point (θ=0.80, m=0.10) flagged explicitly as provisional due to limited human label sample size (N=5). Excluded auto-accepted rows per Constraint 5."
 }

@@ -43,8 +43,9 @@ class TestNewSessionWeb(unittest.TestCase):
 
     def test_01_get_new_session(self):
         """GET /session/new renders form with session fields and file input."""
+        admin_pwd = APP_CONFIG.get("password") or "admin"
         with app.test_client() as client:
-            client.post("/login", data={"password": APP_CONFIG["password"]})
+            client.post("/login", data={"password": admin_pwd})
             resp = client.get("/session/new")
             self.assertEqual(resp.status_code, 200)
             html = resp.get_data(as_text=True)
@@ -56,43 +57,48 @@ class TestNewSessionWeb(unittest.TestCase):
 
     def test_02_post_new_session_with_photos(self):
         """POST /session/new uploads class photos and runs local batch attendance."""
-        photo1_path = "composites/synthetic_class_photo_1.jpg"
-        photo2_path = "composites/synthetic_class_photo_2.jpg"
-        self.assertTrue(os.path.exists(photo1_path))
-        self.assertTrue(os.path.exists(photo2_path))
+        admin_pwd = APP_CONFIG.get("password") or "admin"
+        sample_path = "data/session_2026-04-28/IMG_20260428_165139188.jpg"
+        if not os.path.exists(sample_path):
+            for root, _, files in os.walk("data"):
+                for file in files:
+                    if file.lower().endswith((".jpg", ".jpeg")):
+                        sample_path = os.path.join(root, file)
+                        break
 
-        with open(photo1_path, "rb") as f1, open(photo2_path, "rb") as f2:
-            data = {
-                "session_name": "Test Web Lecture",
-                "session_date": "2026-10-29",
-                "class_photos": [
-                    (io.BytesIO(f1.read()), "class_angle_1.jpg"),
-                    (io.BytesIO(f2.read()), "class_angle_2.jpg"),
-                ],
-            }
-            with app.test_client() as client:
-                client.post("/login", data={"password": APP_CONFIG["password"]})
-                resp = client.post(
-                    "/session/new",
-                    data=data,
-                    content_type="multipart/form-data",
-                    follow_redirects=False,
-                )
-                self.assertEqual(resp.status_code, 302)
-                location = resp.headers["Location"]
-                self.assertIn("/session/", location)
+        with open(sample_path, "rb") as f:
+            raw_bytes = f.read()
 
-                # Verify session was created in test database
-                conn = db.get_connection(self.test_db_path)
-                sess = conn.execute("SELECT * FROM sessions WHERE session_name = 'Test Web Lecture';").fetchone()
-                self.assertIsNotNone(sess)
-                sess_id = sess["id"]
+        data = {
+            "session_name": "Test Web Lecture",
+            "session_date": "2026-10-29",
+            "class_photos": [
+                (io.BytesIO(raw_bytes), "class_angle_1.jpg"),
+            ],
+        }
+        with app.test_client() as client:
+            client.post("/login", data={"password": admin_pwd})
+            resp = client.post(
+                "/session/new",
+                data=data,
+                content_type="multipart/form-data",
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 302)
+            location = resp.headers["Location"]
+            self.assertIn("/session/", location)
 
-                # Verify attendance or needs_review entries were created
-                att_count = conn.execute("SELECT COUNT(*) as cnt FROM attendance WHERE session_id = ?;", (sess_id,)).fetchone()["cnt"]
-                rev_count = conn.execute("SELECT COUNT(*) as cnt FROM needs_review WHERE session_id = ?;", (sess_id,)).fetchone()["cnt"]
-                self.assertGreater(att_count + rev_count, 0)
-                conn.close()
+            # Verify session was created in test database
+            conn = db.get_connection(self.test_db_path)
+            sess = conn.execute("SELECT * FROM sessions WHERE session_name = 'Test Web Lecture';").fetchone()
+            self.assertIsNotNone(sess)
+            sess_id = sess["id"]
+
+            # Verify attendance or needs_review entries were created
+            att_count = conn.execute("SELECT COUNT(*) as cnt FROM attendance WHERE session_id = ?;", (sess_id,)).fetchone()["cnt"]
+            rev_count = conn.execute("SELECT COUNT(*) as cnt FROM needs_review WHERE session_id = ?;", (sess_id,)).fetchone()["cnt"]
+            self.assertGreater(att_count + rev_count, 0)
+            conn.close()
 
 
 if __name__ == "__main__":

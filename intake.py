@@ -160,8 +160,8 @@ def process_intake(
         # Get singleton models
         models = get_models()
 
-        # Face detection via YuNet
-        faces = models.detect_faces(img_bgr)
+        # Face detection via YuNet (with tiled sliding-window on high-res)
+        faces = models.detect_faces(img_bgr, tiled=True)
         num_faces = len(faces)
         print(f"[*] YuNet Face Detection: {num_faces} face(s) found.")
 

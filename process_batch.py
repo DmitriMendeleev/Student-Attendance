@@ -354,6 +354,12 @@ def process_batch(
     # Initialize Recognition Engine
     engine = RecognitionEngine(db_path=db_path, config_path=config_path, calibration_path=calibration_path)
 
+    # Check if session has an associated cohort course_id (Cohort Filtering)
+    session_course_id = db.get_session_course_id(session_id, db_path=db_path)
+    if session_course_id is not None:
+        print(f"[*] Restricting recognition gallery to Course Cohort ID: {session_course_id}")
+        engine.reload_gallery(course_id=session_course_id)
+
     # Step 4: Display active calibration and warn if synthetic-only
     calib_mode = engine.calibration_metadata.get("mode", "UNSPECIFIED")
     print(
@@ -378,6 +384,20 @@ def process_batch(
     total_unmatched = 0
     deduped_review_count = 0
 
+    # Inter-photo aggregation: track students confirmed present across photos in this session
+    session_present_students = set()
+    try:
+        conn_init = db.get_connection(db_path)
+        existing_pres = conn_init.execute(
+            "SELECT roll_no FROM attendance WHERE session_id = ? AND status = 'PRESENT';",
+            (session_id,)
+        ).fetchall()
+        conn_init.close()
+        for row in existing_pres:
+            session_present_students.add(row["roll_no"])
+    except Exception:
+        pass
+
     # Step 2: Process Per Photo
     for img_idx, img_path in enumerate(image_paths, start=1):
         photo_filename = os.path.basename(img_path)
@@ -392,9 +412,14 @@ def process_batch(
         try:
             img_bgr, orientation, temp_cleanup, auto_rotated = load_and_preprocess_image(img_path)
             h, w = img_bgr.shape[:2]
+            photo_timestamp = None
+            try:
+                photo_timestamp = datetime.datetime.fromtimestamp(os.path.getmtime(img_path)).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
             print(f"[*] Decoded resolution: {w}x{h} (EXIF orientation: {orientation})")
 
-            faces = engine.models.detect_faces(img_bgr)
+            faces = engine.models.detect_faces(img_bgr, tiled=True)
             num_faces = len(faces)
             total_faces_detected += num_faces
             print(f"[*] Detected {num_faces} face(s) via YuNet")
@@ -472,10 +497,8 @@ def process_batch(
                     total_needs_review += 1
                     continue
 
-                # Extract SFace 128-d embedding and match
-                raw_feat = engine.models.recognizer.feature(aligned_chip).flatten().astype(np.float32)
-                norm = np.linalg.norm(raw_feat)
-                query_feat = raw_feat / norm if norm > 1e-6 else raw_feat
+                # Extract feature embedding and match
+                query_feat = engine.models.recognizer.extract_embedding(aligned_chip).flatten().astype(np.float32)
 
                 match_res = engine.match_vectorized(query_feat)
                 match_res["face_idx"] = f_idx
@@ -484,7 +507,7 @@ def process_batch(
                 match_res["aligned_chip"] = aligned_chip
                 photo_candidates.append(match_res)
 
-            # Step 6: Same-Photo Duplicates Arbitration
+            # Step 6: Same-Photo Duplicates Arbitration (Intra-photo 1-to-1 matching)
             # If two or more faces in this single photo best-match the same roll_no:
             # Keep higher similarity, flag second/lower as needs_review reason 'duplicate'.
             candidates_by_roll = {}
@@ -508,6 +531,9 @@ def process_batch(
                         dfx, dfy, dfw, dfh = dup_cand["face_box"]
                         if is_face_previously_rejected(session_id, img_path, (dfx, dfy, dfw, dfh), db_path):
                             print(f"        [STICKY REJECT] Skipped duplicate candidate (previously rejected by reviewer)")
+                            continue
+                        if r_no in session_present_students:
+                            print(f"        [INTER-PHOTO SUPPRESSION] Skipped duplicate needs_review for '{r_no}' (already confirmed PRESENT)")
                             continue
                         print(
                             f"    [!] Same-photo duplicate for '{r_no}': Face #{dup_cand['face_idx']} "
@@ -544,9 +570,34 @@ def process_batch(
 
                 session_all_candidates.add(r_no)
 
+                # Negative Evidence Check: similarity to known human-rejected face
+                if cand.get("negative_match"):
+                    rej_score = cand.get("max_rejected_score", 0.0)
+                    print(
+                        f"    [!] Face #{cand['face_idx']} ({name} - {r_no}): Negative evidence match with human-rejected face "
+                        f"(rej_sim={rej_score:.4f} >= noise_floor) -> needs_review ('rejected_impostor_match')"
+                    )
+                    rev_id, inserted = db.insert_needs_review(
+                        session_id=session_id,
+                        source_photo_path=img_path,
+                        face_box=(cfx, cfy, cfw, cfh),
+                        candidate_roll_no=r_no,
+                        candidate_student_ref_id=ref_id,
+                        confidence=conf,
+                        margin=margin,
+                        reason="rejected_impostor_match",
+                        db_path=db_path,
+                    )
+                    photo_needs_review += 1
+                    total_needs_review += 1
+                    continue
+
                 if conf < engine.threshold:
                     if is_face_previously_rejected(session_id, img_path, (cfx, cfy, cfw, cfh), db_path):
                         print(f"        [STICKY REJECT] Skipped low-confidence face (previously rejected by reviewer)")
+                        continue
+                    if r_no in session_present_students:
+                        print(f"        [INTER-PHOTO SUPPRESSION] Suppressed low-confidence review for '{r_no}' (already confirmed PRESENT)")
                         continue
                     print(f"    [?] Face #{cand['face_idx']} ({name} - {r_no}): Low confidence {conf:.4f} < θ ({engine.threshold:.4f}) -> needs_review ('low_confidence')")
                     rev_id, inserted = db.insert_needs_review(
@@ -578,6 +629,9 @@ def process_batch(
                     if is_face_previously_rejected(session_id, img_path, (cfx, cfy, cfw, cfh), db_path):
                         print(f"        [STICKY REJECT] Skipped thin-margin face (previously rejected by reviewer)")
                         continue
+                    if r_no in session_present_students:
+                        print(f"        [INTER-PHOTO SUPPRESSION] Suppressed thin-margin review for '{r_no}' (already confirmed PRESENT)")
+                        continue
                     print(
                         f"    [?] Face #{cand['face_idx']} ({name} - {r_no}): Thin margin {margin:.4f} < μ ({engine.margin_threshold:.4f}) "
                         f"(Runner-up: {cand['second_best_roll_no']} @ {cand['second_best_score']:.4f}) -> needs_review ('thin_margin')"
@@ -608,18 +662,19 @@ def process_batch(
                     })
 
                 else:
-                    # Step 4 & 7: Auto-Present Qualified Match
-                    # Step 7: Sticky manual: attendance writes use ON CONFLICT ... DO NOTHING
+                    # Step 4 & 7: Auto-Present Qualified Match with Inter-Photo Max-Pooling
                     inserted_att = db.record_attendance_sticky(
                         session_id=session_id,
                         roll_no=r_no,
                         student_ref_id=ref_id,
                         confidence=conf,
                         status="PRESENT",
+                        timestamp=photo_timestamp,
                         db_path=db_path,
                     )
+                    session_present_students.add(r_no)
                     if inserted_att:
-                        print(f"    [✓] Face #{cand['face_idx']} ({name} - {r_no}): PRESENT marked (Sim: {conf:.4f}, Margin: {margin:.4f}) [AUTO-WRITE]")
+                        print(f"    [✓] Face #{cand['face_idx']} ({name} - {r_no}): PRESENT marked/max-pooled (Sim: {conf:.4f}, Margin: {margin:.4f}) [AUTO-WRITE]")
                         total_auto_present += 1
                     else:
                         print(f"    [•] Face #{cand['face_idx']} ({name} - {r_no}): PRESENT already recorded/manual (Sim: {conf:.4f}, Margin: {margin:.4f}) [STICKY/PRESERVED]")

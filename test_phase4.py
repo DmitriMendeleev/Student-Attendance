@@ -198,12 +198,29 @@ class TestPhase4(unittest.TestCase):
         print("  [TEST 3]: ENROLLMENT VS RUNTIME ALIGNMENT CONSISTENCY PROOF")
         print("=" * 75)
 
-        test_image_path = "enrollments/CS01_Aarav_Sharma/synthetic_shot_1.jpg"
-        if not os.path.exists(test_image_path):
-            self.skipTest(f"Test image not found: {test_image_path}")
-
-        img = cv2.imread(test_image_path, cv2.IMREAD_COLOR)
         models = get_models()
+        test_image_path = "enrollments/CS01_Aarav_Sharma/synthetic_shot_1.jpg"
+        if os.path.exists(test_image_path):
+            img = cv2.imread(test_image_path, cv2.IMREAD_COLOR)
+        else:
+            sample_src = "data/session_2026-04-28/IMG_20260428_165139188.jpg"
+            if not os.path.exists(sample_src):
+                for root, _, files in os.walk("data"):
+                    for file in files:
+                        if file.lower().endswith((".jpg", ".jpeg")):
+                            sample_src = os.path.join(root, file)
+                            break
+            raw_img = cv2.imread(sample_src, cv2.IMREAD_COLOR)
+            raw_faces = models.detect_faces(raw_img)
+            f = raw_faces[0]
+            x, y, w, h = int(f[0]), int(f[1]), int(f[2]), int(f[3])
+            margin = int(w * 0.45)
+            x1 = max(0, x - margin)
+            y1 = max(0, y - margin)
+            x2 = min(raw_img.shape[1], x + w + margin)
+            y2 = min(raw_img.shape[0], y + h + margin)
+            img = cv2.resize(raw_img[y1:y2, x1:x2], (200, 250))
+            test_image_path = f"Dynamic crop from {sample_src}"
 
         faces = models.detect_faces(img)
         self.assertGreater(len(faces), 0, "No face detected in test image")

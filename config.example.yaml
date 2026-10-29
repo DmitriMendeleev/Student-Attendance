@@ -25,6 +25,15 @@ models:
       sha256: "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
     cosine_threshold: 0.363
     l2_threshold: 1.128
+  recognizer:
+    active: "arcface"
+    arcface:
+      path: "models/w600k_mbf.onnx"
+
+recognition:
+  threshold: 0.50
+  margin_threshold: 0.08
+  noise_floor: 0.3822
 
 database:
   path: "attendance.db"
@@ -46,5 +55,18 @@ batch:
 dashboard:
   host: "127.0.0.1"
   port: 5001
-  password: "admin"
+  password_hash: ""  # Set via python scripts/set_admin_password.py
   secret_key: "change-this-secret-key-in-production"
+
+capture:
+  tile_width: 1024
+  tile_height: 1024
+  overlap_fraction: 0.20
+  nms_iou_threshold: 0.45
+  tiling_enabled: true
+
+retention:
+  review_days: 30
+  raw_photo_days: 7
+  low_confidence_days: 14
+

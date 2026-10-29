@@ -48,11 +48,12 @@ class RecognitionEngine:
         self.models = get_models(config_path)
 
         # In-memory gallery attributes
-        self.gallery_tensor = np.empty((0, 5, 128), dtype=np.float32)
+        self.gallery_tensor = np.empty((0, 1, 512), dtype=np.float32)
         self.roll_numbers = []
         self.names = []
         self.student_ref_ids = []
         self.num_students = 0
+        self.course_id = None
 
         # Load calibration parameters
         self.threshold = FALLBACK_THRESHOLD
@@ -64,84 +65,151 @@ class RecognitionEngine:
         self.reload_gallery()
 
     def load_calibration(self, calibration_path: str = DEFAULT_CALIBRATION_FILE):
-        """Loads empirical operating threshold and margin from calibration.json."""
-        if os.path.exists(calibration_path):
+        """Loads empirical operating threshold and margin from config.yaml or calibration.json."""
+        import yaml
+        is_arcface = getattr(self.models.recognizer, "model_name", "") == "arcface"
+
+        cfg = {}
+        if hasattr(self, "config_path") and os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, "r") as f:
+                    cfg = yaml.safe_load(f) or {}
+            except Exception:
+                pass
+
+        rec_cfg = cfg.get("recognition", {})
+        default_thresh = 0.50 if is_arcface else FALLBACK_THRESHOLD
+        default_margin = 0.08 if is_arcface else FALLBACK_MARGIN
+        default_noise = 0.3822 if is_arcface else 0.5096
+
+        self.threshold = float(rec_cfg.get("threshold", default_thresh))
+        self.margin_threshold = float(rec_cfg.get("margin_threshold", default_margin))
+        self.noise_floor = float(rec_cfg.get("noise_floor", default_noise))
+        self.calibration_metadata = {}
+
+        if not is_arcface and os.path.exists(calibration_path):
             try:
                 with open(calibration_path, "r") as f:
                     data = json.load(f)
-                    self.threshold = float(data.get("threshold", FALLBACK_THRESHOLD))
-                    self.margin_threshold = float(data.get("margin", FALLBACK_MARGIN))
+                    calib_rec = data.get("recommended_config", {})
+                    self.threshold = float(calib_rec.get("score_threshold", data.get("threshold", self.threshold)))
+                    self.margin_threshold = float(calib_rec.get("margin_threshold", data.get("margin", self.margin_threshold)))
+                    self.noise_floor = float(calib_rec.get("noise_floor", data.get("noise_floor", self.noise_floor)))
                     self.calibration_metadata = data
-                    print(
-                        f"[*] Loaded calibration: Threshold={self.threshold:.4f}, "
-                        f"Margin={self.margin_threshold:.4f} "
-                        f"({data.get('mode', 'UNSPECIFIED')})"
-                    )
-                    return
             except Exception as e:
                 print(f"[!] Warning: Failed to parse calibration file '{calibration_path}': {e}", file=sys.stderr)
 
         print(
-            f"[*] Using fallback thresholds: Threshold={self.threshold:.4f}, "
-            f"Margin={self.margin_threshold:.4f}"
+            f"[*] Operating parameters ({self.models.recognizer.model_name}): "
+            f"Threshold={self.threshold:.4f}, Margin={self.margin_threshold:.4f}, NoiseFloor={self.noise_floor:.4f}"
         )
 
-    def reload_gallery(self):
+    def reload_gallery(self, course_id: int = None):
         """
-        Loads all enrolled student BLOBs from attendance.db into
-        in-memory (N, 5, 128) float32 array.
+        Loads enrolled student BLOBs from attendance.db into
+        in-memory (N, K_max, D) float32 array.
+        When course_id is specified, strictly restricts gallery to students enrolled in that cohort.
+        Supports variable templates per student (padded with zeros for vectorization) and dynamic dimensions.
         """
-        students = db.get_all_students(self.db_path)
+        self.course_id = course_id
+        active_model = self.models.recognizer.model_name
+        D = self.models.recognizer.embedding_dim
+
+        if course_id is not None:
+            students = db.get_students_for_course(course_id, db_path=self.db_path, model_name=active_model)
+            if len(students) == 0:
+                students = db.get_students_for_course(course_id, db_path=self.db_path, model_name=None)
+        else:
+            students = db.get_all_students(self.db_path, model_name=active_model)
+            if len(students) == 0:
+                students = db.get_all_students(self.db_path, model_name=None)
+
         self.num_students = len(students)
 
         if self.num_students == 0:
-            self.gallery_tensor = np.empty((0, 5, 128), dtype=np.float32)
+            self.gallery_tensor = np.empty((0, 1, D), dtype=np.float32)
             self.roll_numbers = []
             self.names = []
             self.student_ref_ids = []
             return
+
+        D = students[0]["embeddings"].shape[-1]
 
         tensors = []
         self.roll_numbers = []
         self.names = []
         self.student_ref_ids = []
 
+        # Find maximum template count across enrolled students
+        k_max = 1
         for s in students:
-            emb = s["embeddings"]  # unpacked shape (5, 128)
-            # Ensure float32 and unit normalized along axis 1
+            emb = s["embeddings"]
             emb_arr = np.asarray(emb, dtype=np.float32)
+            if emb_arr.ndim == 1:
+                emb_arr = emb_arr.reshape(1, -1)
+            k_max = max(k_max, emb_arr.shape[0])
+
+        for s in students:
+            emb = s["embeddings"]
+            emb_arr = np.asarray(emb, dtype=np.float32)
+            if emb_arr.ndim == 1:
+                emb_arr = emb_arr.reshape(1, -1)
+
+            # Ensure unit normalized along axis 1
             norms = np.linalg.norm(emb_arr, axis=1, keepdims=True)
             norms = np.where(norms < 1e-6, 1.0, norms)
             normed_emb = emb_arr / norms
 
-            tensors.append(normed_emb)
+            # Pad to (k_max, D) with zeros if student has fewer than k_max templates
+            k_i = normed_emb.shape[0]
+            if k_i < k_max:
+                padded = np.zeros((k_max, D), dtype=np.float32)
+                padded[:k_i] = normed_emb
+                tensors.append(padded)
+            else:
+                tensors.append(normed_emb)
+
             self.roll_numbers.append(s["roll_no"])
             self.names.append(s["name"])
             self.student_ref_ids.append(s["student_ref_id"])
 
-        # Stack into (N, 5, 128) tensor
+        # Stack into (N, K_max, D) tensor
         self.gallery_tensor = np.stack(tensors, axis=0).astype(np.float32)
-        assert self.gallery_tensor.shape == (self.num_students, 5, 128)
 
+        # Load negative evidence (human-rejected face embeddings)
+        rejected_records = db.get_all_rejected_embeddings(self.db_path)
+        valid_rejected = []
+        if rejected_records:
+            for r in rejected_records:
+                r_emb = np.asarray(r["embedding"], dtype=np.float32).flatten()
+                if r_emb.shape[0] == D:
+                    valid_rejected.append(r_emb)
+        if valid_rejected:
+            self.rejected_tensor = np.stack(valid_rejected, axis=0).astype(np.float32)
+        else:
+            self.rejected_tensor = np.empty((0, D), dtype=np.float32)
+
+        cohort_str = f"cohort course_id={course_id}" if course_id is not None else "global gallery"
         print(
-            f"[✓] Loaded gallery tensor into memory: shape={self.gallery_tensor.shape}, "
-            f"dtype={self.gallery_tensor.dtype} ({self.num_students} enrolled students)"
+            f"[✓] Loaded {cohort_str} into memory: shape={self.gallery_tensor.shape}, "
+            f"dtype={self.gallery_tensor.dtype} ({self.num_students} enrolled students, {len(self.rejected_tensor)} rejected embeddings)"
         )
 
     def match_vectorized(self, query_embedding: np.ndarray) -> dict:
         """
-        Matches a single 128-d query embedding against the entire in-memory gallery.
+        Matches a single D-dimensional query embedding against the entire in-memory gallery.
         
         Execution:
-          1. Single BLAS matrix multiplication computes all N x 5 similarities at once.
+          1. Single BLAS matrix multiplication computes all N x K_max similarities at once.
           2. Max per student produces (N,) scores.
           3. Margin = best score minus second-best DISTINCT student's score.
+          4. Negative Evidence: Evaluates similarity to human-rejected faces in rejected_embeddings.
           
         Constraint: ZERO Python loops over students or templates.
         
         Returns:
             dict with match decision, roll_no, name, confidence, margin, winning template,
-            and runner-up details.
+            runner-up details, and negative evidence flags.
         """
         if self.num_students == 0:
             return {
@@ -150,11 +218,15 @@ class RecognitionEngine:
                 "roll_no": None,
                 "name": None,
                 "student_ref_id": None,
+                "candidate_roll_no": None,
+                "candidate_name": None,
                 "confidence": 0.0,
                 "margin": 0.0,
                 "winning_template_idx": -1,
                 "second_best_roll_no": None,
                 "second_best_score": 0.0,
+                "negative_match": False,
+                "max_rejected_score": 0.0,
             }
 
         # Ensure normalized 1D float32 array
@@ -164,12 +236,13 @@ class RecognitionEngine:
             q = q / q_norm
 
         N = self.num_students
+        K_max = self.gallery_tensor.shape[1]
+        D = self.gallery_tensor.shape[2]
 
-        # Step 1: All N x 5 cosine similarities in ONE vectorized operation
-        # Reshape (N, 5, 128) to (N*5, 128) and matrix-vector multiply with q (128,)
-        flat_gallery = self.gallery_tensor.reshape(N * 5, 128)
-        all_sims_flat = flat_gallery @ q  # BLAS GEMV: shape (N*5,)
-        sims_matrix = all_sims_flat.reshape(N, 5)  # shape (N, 5)
+        # Step 1: All N x K_max cosine similarities in ONE vectorized operation
+        flat_gallery = self.gallery_tensor.reshape(N * K_max, D)
+        all_sims_flat = flat_gallery @ q  # BLAS GEMV: shape (N*K_max,)
+        sims_matrix = all_sims_flat.reshape(N, K_max)  # shape (N, K_max)
 
         # Step 2: Max per student gives (N,) scores and winning template indices
         student_scores = np.max(sims_matrix, axis=1)  # shape (N,)
@@ -203,8 +276,20 @@ class RecognitionEngine:
             best_ref_id = self.student_ref_ids[0]
             runner_up_roll_no = None
 
-        # Match Decision Rule: score >= threshold AND margin >= margin_threshold
-        is_match = (best_score >= self.threshold) and (margin >= self.margin_threshold)
+        # Step 3.5: Negative Evidence Check (against human-rejected faces)
+        negative_match = False
+        max_rejected_score = 0.0
+        if hasattr(self, "rejected_tensor") and len(self.rejected_tensor) > 0 and self.rejected_tensor.shape[1] == D:
+            rej_sims = self.rejected_tensor @ q
+            max_rejected_score = float(np.max(rej_sims))
+            if max_rejected_score >= self.threshold:
+                negative_match = True
+            # If query is closer to a rejected face than best student or above noise floor and competitive:
+            if max_rejected_score >= best_score or (max_rejected_score >= self.noise_floor and max_rejected_score >= best_score - 0.05):
+                negative_match = True
+
+        # Match Decision Rule: score >= threshold AND margin >= margin_threshold AND NOT negative_match
+        is_match = (best_score >= self.threshold) and (margin >= self.margin_threshold) and (not negative_match)
 
         return {
             "match": bool(is_match),
@@ -218,6 +303,8 @@ class RecognitionEngine:
             "winning_template_idx": winning_template,
             "second_best_roll_no": runner_up_roll_no,
             "second_best_score": runner_up_score,
+            "negative_match": bool(negative_match),
+            "max_rejected_score": float(max_rejected_score),
             "threshold": float(self.threshold),
             "margin_threshold": float(self.margin_threshold),
             "all_student_scores": student_scores,
@@ -233,13 +320,8 @@ class RecognitionEngine:
         # Landmark-based alignCrop
         aligned_chip = self.models.align_face(image, face_box)
 
-        # SFace feature extraction
-        raw_feat = self.models.recognizer.feature(aligned_chip).flatten().astype(np.float32)
-        norm = np.linalg.norm(raw_feat)
-        if norm > 1e-6:
-            query_feat = raw_feat / norm
-        else:
-            query_feat = raw_feat
+        # Feature extraction via BaseFaceRecognizer interface
+        query_feat = self.models.recognizer.extract_embedding(aligned_chip)
 
         # Vectorized matching
         match_result = self.match_vectorized(query_feat)
@@ -248,11 +330,12 @@ class RecognitionEngine:
         match_result["aligned_chip"] = aligned_chip
         return match_result
 
-    def recognize_frame(self, image: np.ndarray) -> list:
+    def recognize_frame(self, image: np.ndarray, tiled: bool = True) -> list:
         """
-        Detects all faces in image using YuNet and recognizes each against the gallery.
+        Detects all faces in image using YuNet (tiled sliding-window on high-res)
+        and recognizes each against the gallery.
         """
-        faces = self.models.detect_faces(image)
+        faces = self.models.detect_faces(image, tiled=tiled)
         results = []
         for face_data in faces:
             res = self.recognize_face(image, face_data)
