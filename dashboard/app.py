@@ -26,12 +26,16 @@ import json
 import base64
 import datetime
 import tempfile
+import time
+import secrets
+import hmac
 import functools
 import subprocess
 import numpy as np
 import cv2
 import yaml
 from PIL import Image
+from werkzeug.security import check_password_hash
 from flask import (
     Flask,
     g,
@@ -69,10 +73,18 @@ def load_app_config(config_path: str = DEFAULT_CONFIG_PATH) -> dict:
             cfg = yaml.safe_load(f) or {}
     dash_cfg = cfg.get("dashboard", {})
     batch_cfg = cfg.get("batch", {})
+
+    # Secret key must come from environment or config, never hardcoded default
+    secret_key = os.environ.get("FLASK_SECRET_KEY") or dash_cfg.get("secret_key")
+    if not secret_key:
+        secret_key = secrets.token_hex(32)
+        print("[SECURITY NOTICE] No secret_key in config or env. Generated random in-memory secret_key.", file=sys.stderr)
+
     return {
-        "password": str(dash_cfg.get("password", "admin")),
-        "secret_key": str(dash_cfg.get("secret_key", "face-attendance-secret-key-phase6")),
-        "host": str(dash_cfg.get("host", "127.0.0.1")),
+        "password_hash": dash_cfg.get("password_hash"),
+        "password": dash_cfg.get("password"),
+        "secret_key": str(secret_key),
+        "host": "127.0.0.1",
         "port": int(dash_cfg.get("port", 5001)),
         "db_path": os.path.join(PARENT_DIR, cfg.get("database", {}).get("path", "attendance.db")),
         "min_face_px": int(batch_cfg.get("min_face_px", 48)),
@@ -84,6 +96,59 @@ APP_CONFIG = load_app_config()
 
 app = Flask(__name__)
 app.secret_key = APP_CONFIG["secret_key"]
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=False,  # Bound to local loopback (127.0.0.1)
+)
+
+# -----------------------------------------------------------------------------
+# Rate Limiting & CSRF Protection
+# -----------------------------------------------------------------------------
+LOGIN_ATTEMPTS = {}  # ip -> list of float timestamps
+MAX_FAILED_LOGINS = 5
+LOCKOUT_WINDOW_SECONDS = 300  # 5 minutes
+
+
+def verify_password(entered_password: str) -> bool:
+    """Verify password against pbkdf2 hash, with safe fallback for legacy plain text."""
+    pwd_hash = APP_CONFIG.get("password_hash")
+    if pwd_hash:
+        try:
+            return check_password_hash(pwd_hash, entered_password)
+        except Exception:
+            return False
+    raw_pwd = APP_CONFIG.get("password")
+    if raw_pwd:
+        return hmac.compare_digest(str(raw_pwd), str(entered_password))
+    return False
+
+
+def get_csrf_token() -> str:
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_hex(24)
+    return session["csrf_token"]
+
+
+@app.context_processor
+def inject_csrf_token():
+    return dict(csrf_token=get_csrf_token)
+
+
+@app.before_request
+def csrf_protect():
+    if request.method == "POST":
+        # Allow testing bypass unless CSRF is explicitly enforced in tests
+        if app.config.get("TESTING") and not app.config.get("ENFORCE_CSRF", False):
+            return
+        submitted = (
+            request.form.get("csrf_token")
+            or request.headers.get("X-CSRFToken")
+            or request.headers.get("X-CSRF-Token")
+        )
+        expected = session.get("csrf_token")
+        if not expected or not submitted or not hmac.compare_digest(submitted, expected):
+            abort(403, description="CSRF validation failed: token missing or invalid.")
 
 
 # -----------------------------------------------------------------------------
@@ -654,6 +719,7 @@ LOGIN_HTML = """
     {% endif %}
 
     <form method="POST" action="/login" id="login-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <input type="hidden" name="next" value="{{ next_url }}">
       <div class="form-group">
         <label class="form-label" for="password">System Password</label>
@@ -668,13 +734,29 @@ LOGIN_HTML = """
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    ip = request.remote_addr or "127.0.0.1"
+    now = time.time()
+    # Clean expired rate limit attempts
+    attempts = [t for t in LOGIN_ATTEMPTS.get(ip, []) if now - t < LOCKOUT_WINDOW_SECONDS]
+    LOGIN_ATTEMPTS[ip] = attempts
+
     if request.method == "POST":
+        if len(attempts) >= MAX_FAILED_LOGINS:
+            wait_time = int(LOCKOUT_WINDOW_SECONDS - (now - attempts[0]))
+            err = f"Too many failed login attempts. Temporarily locked out for {max(1, wait_time)} seconds."
+            return render_template_string(LOGIN_HTML, css=BASE_CSS, error=err, next_url=""), 429
+
         entered_pass = request.form.get("password", "")
         next_url = request.form.get("next") or url_for("sessions_list")
-        if entered_pass == APP_CONFIG["password"]:
+        if verify_password(entered_pass):
+            LOGIN_ATTEMPTS.pop(ip, None)
             session["logged_in"] = True
             return redirect(next_url)
-        return render_template_string(LOGIN_HTML, css=BASE_CSS, error="Invalid password. Check dashboard.password in config.yaml.", next_url=next_url)
+
+        LOGIN_ATTEMPTS[ip].append(now)
+        rem = MAX_FAILED_LOGINS - len(LOGIN_ATTEMPTS[ip])
+        err = f"Invalid password. ({rem} attempt{'s' if rem != 1 else ''} remaining before lockout)"
+        return render_template_string(LOGIN_HTML, css=BASE_CSS, error=err, next_url=next_url), 401
 
     next_url = request.args.get("next", "")
     return render_template_string(LOGIN_HTML, css=BASE_CSS, error=None, next_url=next_url)
@@ -942,6 +1024,7 @@ SESSION_SHEET_HTML = """
     <div class="modal-box">
       <h3 style="font-size: 1.15rem; font-weight: 700; margin-bottom: 1rem;" id="modal-title">Manual Attendance Override</h3>
       <form method="POST" action="/session/{{ session.id }}/attendance/edit">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" id="modal-roll-no" name="roll_no" value="">
         <div class="form-group">
           <label class="form-label">Student</label>
@@ -1133,6 +1216,7 @@ REVIEW_CONTACT_SHEET_HTML = """
         <div class="review-actions">
           <!-- Action 1: Assign to enrolled roll_no -->
           <form method="POST" action="/session/{{ session.id }}/review/{{ item.id }}/assign" style="margin: 0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div style="display: flex; gap: 0.35rem; margin-bottom: 0.35rem;">
               <select name="roll_no" class="form-control" style="padding: 0.35rem; font-size: 0.8rem;" required id="select-roll-{{ item.id }}">
                 <option value="" disabled selected>Select Student...</option>
@@ -1150,6 +1234,7 @@ REVIEW_CONTACT_SHEET_HTML = """
           <!-- Action 2 & 3: Reject / Defer -->
           <div style="display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.25rem;">
             <form method="POST" action="/session/{{ session.id }}/review/{{ item.id }}/reject" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <div style="display: flex; gap: 0.35rem;">
                 <input type="text" name="reason" value="Visitor not enrolled in course" class="form-control" placeholder="Rejection reason" required style="padding: 0.35rem; font-size: 0.75rem;" id="reason-reject-{{ item.id }}">
                 <button type="submit" class="btn btn-danger btn-sm" id="btn-reject-{{ item.id }}">Reject</button>
@@ -1157,6 +1242,7 @@ REVIEW_CONTACT_SHEET_HTML = """
             </form>
 
             <form method="POST" action="/session/{{ session.id }}/review/{{ item.id }}/defer" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button type="submit" class="btn btn-secondary btn-sm" style="width: 100%;" id="btn-defer-{{ item.id }}">
                 Defer (Keep Unresolved)
               </button>
@@ -1498,6 +1584,7 @@ ENROLL_HTML = """
         </h2>
 
         <form id="enroll-form" method="POST" action="/enroll" enctype="multipart/form-data" onsubmit="handleEnrollSubmit(event)">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 1rem;">
             <div class="form-group" style="margin-bottom: 0;">
               <label class="form-label" for="roll_no">Roll Number <span style="color: var(--danger);">*</span></label>
@@ -1666,6 +1753,7 @@ ENROLL_HTML = """
                   </td>
                   <td style="text-align: right;">
                     <form method="POST" action="/student/{{ s.roll_no }}/delete" style="display: inline; margin: 0;" onsubmit="return confirmDelete('{{ s.roll_no }}', '{{ s.name }}');">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                       <button type="submit" class="btn btn-danger btn-sm" style="padding: 0.2rem 0.5rem; font-size: 0.72rem;">Delete</button>
                     </form>
                   </td>
@@ -2384,6 +2472,7 @@ NEW_SESSION_HTML = """
       </h2>
 
       <form id="session-form" method="POST" action="/session/new" enctype="multipart/form-data" onsubmit="handleSessionSubmit(event)">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div style="display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 1rem; margin-bottom: 1.25rem;">
           <div class="form-group" style="margin-bottom: 0;">
             <label class="form-label" for="session_name">Session / Lecture Name <span style="color: var(--danger);">*</span></label>
@@ -2654,8 +2743,7 @@ def new_session():
 # -----------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    host = APP_CONFIG["host"]
+    host = "127.0.0.1"
     port = APP_CONFIG["port"]
-    print(f"[*] Starting Face Attendance Dashboard on http://{host}:{port}")
-    print(f"[*] Password from config.yaml: '{APP_CONFIG['password']}'")
+    print(f"[*] Starting Face Attendance Dashboard on http://{host}:{port} (debug=False, loopback-only)")
     app.run(host=host, port=port, debug=False)

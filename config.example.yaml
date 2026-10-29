@@ -46,5 +46,5 @@ batch:
 dashboard:
   host: "127.0.0.1"
   port: 5001
-  password: "admin"
+  password_hash: ""  # Set via python scripts/set_admin_password.py
   secret_key: "change-this-secret-key-in-production"
