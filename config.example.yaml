@@ -48,3 +48,11 @@ dashboard:
   port: 5001
   password_hash: ""  # Set via python scripts/set_admin_password.py
   secret_key: "change-this-secret-key-in-production"
+
+capture:
+  tile_width: 1024
+  tile_height: 1024
+  overlap_fraction: 0.20
+  nms_iou_threshold: 0.45
+  tiling_enabled: true
+

@@ -90,14 +90,10 @@ class ModelLoader:
                 return yaml.safe_load(f) or {}
         return {}
 
-    def detect_faces(self, image: np.ndarray) -> np.ndarray:
+    def detect_faces_single(self, image: np.ndarray) -> np.ndarray:
         """
-        Detect faces in image using YuNet.
+        Direct single-pass face detection using YuNet on image.
         Dynamically adjusts detector input size to match image dimensions.
-        Returns:
-            np.ndarray of shape (N, 15) where N is number of detected faces.
-            Each row contains: [x, y, w, h, x_re, y_re, x_le, y_le, x_nt, y_nt, x_rc, y_rc, x_lc, y_lc, score]
-            Returns empty array of shape (0, 15) if no face is detected.
         """
         if image is None or image.size == 0:
             raise ValueError("Input image is None or empty.")
@@ -111,6 +107,43 @@ class ModelLoader:
         if faces is None or len(faces) == 0:
             return np.empty((0, 15), dtype=np.float32)
         return faces
+
+    def detect_faces_tiled(
+        self,
+        image: np.ndarray,
+        tile_width: int = None,
+        tile_height: int = None,
+        overlap_fraction: float = None,
+        nms_iou_threshold: float = None,
+        tiling_enabled: bool = True,
+    ) -> np.ndarray:
+        """
+        Performs sliding-window tiled detection using YuNet with boundary NMS.
+        """
+        from detect import detect_faces_tiled
+        return detect_faces_tiled(
+            image=image,
+            models=self,
+            tile_width=tile_width,
+            tile_height=tile_height,
+            overlap_fraction=overlap_fraction,
+            nms_iou_threshold=nms_iou_threshold,
+            tiling_enabled=tiling_enabled,
+        )
+
+    def detect_faces(self, image: np.ndarray, tiled: bool = False) -> np.ndarray:
+        """
+        Detect faces in image using YuNet.
+        If tiled is True and image resolution exceeds tile dimensions,
+        executes sliding-window tiled detection with boundary NMS.
+        Returns:
+            np.ndarray of shape (N, 15) where N is number of detected faces.
+            Each row contains: [x, y, w, h, x_re, y_re, x_le, y_le, x_nt, y_nt, x_rc, y_rc, x_lc, y_lc, score]
+            Returns empty array of shape (0, 15) if no face is detected.
+        """
+        if tiled:
+            return self.detect_faces_tiled(image)
+        return self.detect_faces_single(image)
 
     def align_face(self, image: np.ndarray, face_box: np.ndarray) -> np.ndarray:
         """

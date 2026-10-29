@@ -274,11 +274,12 @@ class RecognitionEngine:
         match_result["aligned_chip"] = aligned_chip
         return match_result
 
-    def recognize_frame(self, image: np.ndarray) -> list:
+    def recognize_frame(self, image: np.ndarray, tiled: bool = True) -> list:
         """
-        Detects all faces in image using YuNet and recognizes each against the gallery.
+        Detects all faces in image using YuNet (tiled sliding-window on high-res)
+        and recognizes each against the gallery.
         """
-        faces = self.models.detect_faces(image)
+        faces = self.models.detect_faces(image, tiled=tiled)
         results = []
         for face_data in faces:
             res = self.recognize_face(image, face_data)

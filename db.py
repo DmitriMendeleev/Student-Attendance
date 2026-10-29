@@ -556,11 +556,15 @@ def record_attendance_sticky(
     student_ref_id: int,
     confidence: float,
     status: str = "PRESENT",
+    timestamp: str = None,
     db_path: str = None,
 ) -> bool:
     """
     Record attendance with sticky manual protection and max-pooled confidence upsert.
-    Uses ON CONFLICT(session_id, student_ref_id) DO UPDATE SET confidence = MAX(attendance.confidence, excluded.confidence).
+    Uses ON CONFLICT(session_id, student_ref_id) DO UPDATE SET:
+      - confidence = MAX(attendance.confidence, excluded.confidence)
+      - timestamp = CASE WHEN excluded.confidence > attendance.confidence THEN excluded.timestamp ELSE attendance.timestamp END
+    Guarantees that attendance is recorded once with MAX(confidence) and timestamp of the strongest frame.
     Automatically suppresses unresolved review items for this student in the same session.
     """
     conn = get_connection(db_path)
@@ -569,12 +573,13 @@ def record_attendance_sticky(
             cursor = conn.execute(
                 """
                 INSERT INTO attendance (session_id, roll_no, student_ref_id, timestamp, confidence, status, manual)
-                VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, 0)
+                VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, 0)
                 ON CONFLICT(session_id, student_ref_id) DO UPDATE SET
+                    timestamp = CASE WHEN excluded.confidence > attendance.confidence THEN excluded.timestamp ELSE attendance.timestamp END,
                     confidence = MAX(attendance.confidence, excluded.confidence)
                 WHERE attendance.manual = 0;
                 """,
-                (session_id, roll_no.strip(), int(student_ref_id), float(confidence), status)
+                (session_id, roll_no.strip(), int(student_ref_id), timestamp, float(confidence), status)
             )
             inserted_or_updated = cursor.rowcount > 0
 

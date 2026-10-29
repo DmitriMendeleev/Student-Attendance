@@ -406,9 +406,14 @@ def process_batch(
         try:
             img_bgr, orientation, temp_cleanup, auto_rotated = load_and_preprocess_image(img_path)
             h, w = img_bgr.shape[:2]
+            photo_timestamp = None
+            try:
+                photo_timestamp = datetime.datetime.fromtimestamp(os.path.getmtime(img_path)).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
             print(f"[*] Decoded resolution: {w}x{h} (EXIF orientation: {orientation})")
 
-            faces = engine.models.detect_faces(img_bgr)
+            faces = engine.models.detect_faces(img_bgr, tiled=True)
             num_faces = len(faces)
             total_faces_detected += num_faces
             print(f"[*] Detected {num_faces} face(s) via YuNet")
@@ -660,6 +665,7 @@ def process_batch(
                         student_ref_id=ref_id,
                         confidence=conf,
                         status="PRESENT",
+                        timestamp=photo_timestamp,
                         db_path=db_path,
                     )
                     session_present_students.add(r_no)
