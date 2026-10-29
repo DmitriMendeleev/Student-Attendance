@@ -259,13 +259,8 @@ class RecognitionEngine:
         # Landmark-based alignCrop
         aligned_chip = self.models.align_face(image, face_box)
 
-        # SFace feature extraction
-        raw_feat = self.models.recognizer.feature(aligned_chip).flatten().astype(np.float32)
-        norm = np.linalg.norm(raw_feat)
-        if norm > 1e-6:
-            query_feat = raw_feat / norm
-        else:
-            query_feat = raw_feat
+        # Feature extraction via BaseFaceRecognizer interface
+        query_feat = self.models.recognizer.extract_embedding(aligned_chip)
 
         # Vectorized matching
         match_result = self.match_vectorized(query_feat)

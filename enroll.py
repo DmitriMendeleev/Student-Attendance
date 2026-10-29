@@ -132,12 +132,11 @@ def process_capture_image(
             f"Capture #{capture_idx + 1}: Image is too blurry (Laplacian variance {blur_var:.1f} < cutoff {blur_threshold:.1f})."
         )
 
-    # SFace feature extraction
-    raw_feature = models.recognizer.feature(aligned_chip).flatten().astype(np.float32)
-    norm = np.linalg.norm(raw_feature)
+    # Feature extraction via BaseFaceRecognizer interface
+    normalized_feature = models.recognizer.extract_embedding(aligned_chip)
+    norm = float(np.linalg.norm(normalized_feature))
     if norm < 1e-6:
         raise RuntimeError(f"Capture #{capture_idx + 1}: Feature extraction produced zero vector.")
-    normalized_feature = raw_feature / norm
 
     return {
         "embedding": normalized_feature,

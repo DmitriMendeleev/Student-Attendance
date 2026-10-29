@@ -76,10 +76,12 @@ class ModelLoader:
                 top_k=self.top_k,
             )
 
-            self.recognizer = cv2.FaceRecognizerSF.create(
+            from recognizers.sface import SFaceRecognizer
+            raw_sface = cv2.FaceRecognizerSF.create(
                 model=sface_path,
                 config="",
             )
+            self.recognizer = SFaceRecognizer(sface_instance=raw_sface)
 
             self._current_input_size = self.initial_input_size
             self._initialized = True
@@ -160,9 +162,7 @@ class ModelLoader:
         Extract 128-dimensional L2-normalized embedding vector from face.
         """
         aligned_face = self.align_face(image, face_box)
-        feature = self.recognizer.feature(aligned_face)
-        # Flatten to 1D float32 array
-        return feature.flatten().astype(np.float32)
+        return self.recognizer.extract_embedding(aligned_face)
 
     def match(self, feature1: np.ndarray, feature2: np.ndarray, metric: str = "cosine") -> float:
         """
