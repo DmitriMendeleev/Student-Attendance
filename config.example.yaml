@@ -65,3 +65,8 @@ capture:
   nms_iou_threshold: 0.45
   tiling_enabled: true
 
+retention:
+  review_days: 30
+  raw_photo_days: 7
+  low_confidence_days: 14
+
