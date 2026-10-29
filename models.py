@@ -1,0 +1,159 @@
+"""
+models.py
+Thread-safe Singleton loader for OpenCV YuNet (face detector) and SFace (face recognizer).
+Provides dynamic input resizing, landmark-based face alignment, 128-d embedding extraction,
+and identity matching.
+"""
+
+import os
+import sys
+import threading
+import numpy as np
+import cv2
+import yaml
+
+
+class ModelLoader:
+    """
+    Thread-safe Singleton class managing YuNet and SFace model instances.
+    Ensures model weights are parsed into memory exactly once per process.
+    """
+    _instance = None
+    _lock = threading.Lock()
+
+    def __new__(cls, config_path: str = "config.yaml"):
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super(ModelLoader, cls).__new__(cls)
+                    cls._instance._initialized = False
+        return cls._instance
+
+    def __init__(self, config_path: str = "config.yaml"):
+        if self._initialized:
+            return
+
+        with self._lock:
+            if self._initialized:
+                return
+
+            self.config = self._load_config(config_path)
+
+            yunet_cfg = self.config.get("models", {}).get("yunet", {})
+            sface_cfg = self.config.get("models", {}).get("sface", {})
+
+            yunet_path = yunet_cfg.get("path", "models/face_detection_yunet_2023mar.onnx")
+            sface_path = sface_cfg.get("path", "models/face_recognition_sface_2021dec.onnx")
+
+            if not os.path.exists(yunet_path):
+                raise FileNotFoundError(
+                    f"FATAL: YuNet model not found at '{yunet_path}'. "
+                    f"Run `python download_models.py` first."
+                )
+            if not os.path.exists(sface_path):
+                raise FileNotFoundError(
+                    f"FATAL: SFace model not found at '{sface_path}'. "
+                    f"Run `python download_models.py` first."
+                )
+
+            # Detector hyperparameters
+            self.conf_threshold = float(yunet_cfg.get("conf_threshold", 0.8))
+            self.nms_threshold = float(yunet_cfg.get("nms_threshold", 0.3))
+            self.top_k = int(yunet_cfg.get("top_k", 5000))
+            self.initial_input_size = tuple(yunet_cfg.get("input_size", [320, 320]))
+
+            # Recognizer hyperparameters
+            self.cosine_threshold = float(sface_cfg.get("cosine_threshold", 0.363))
+            self.l2_threshold = float(sface_cfg.get("l2_threshold", 1.128))
+
+            # Initialize OpenCV DNN models
+            self.detector = cv2.FaceDetectorYN.create(
+                model=yunet_path,
+                config="",
+                input_size=self.initial_input_size,
+                score_threshold=self.conf_threshold,
+                nms_threshold=self.nms_threshold,
+                top_k=self.top_k,
+            )
+
+            self.recognizer = cv2.FaceRecognizerSF.create(
+                model=sface_path,
+                config="",
+            )
+
+            self._current_input_size = self.initial_input_size
+            self._initialized = True
+
+    def _load_config(self, config_path: str) -> dict:
+        if os.path.exists(config_path):
+            with open(config_path, "r") as f:
+                return yaml.safe_load(f) or {}
+        return {}
+
+    def detect_faces(self, image: np.ndarray) -> np.ndarray:
+        """
+        Detect faces in image using YuNet.
+        Dynamically adjusts detector input size to match image dimensions.
+        Returns:
+            np.ndarray of shape (N, 15) where N is number of detected faces.
+            Each row contains: [x, y, w, h, x_re, y_re, x_le, y_le, x_nt, y_nt, x_rc, y_rc, x_lc, y_lc, score]
+            Returns empty array of shape (0, 15) if no face is detected.
+        """
+        if image is None or image.size == 0:
+            raise ValueError("Input image is None or empty.")
+
+        h, w = image.shape[:2]
+        if self._current_input_size != (w, h):
+            self.detector.setInputSize((w, h))
+            self._current_input_size = (w, h)
+
+        _, faces = self.detector.detect(image)
+        if faces is None or len(faces) == 0:
+            return np.empty((0, 15), dtype=np.float32)
+        return faces
+
+    def align_face(self, image: np.ndarray, face_box: np.ndarray) -> np.ndarray:
+        """
+        Align and crop face using SFace landmark-based affine transformation.
+        Returns 112x112 aligned BGR face chip.
+        """
+        if image is None or face_box is None:
+            raise ValueError("Image and face_box must be provided.")
+        aligned_face = self.recognizer.alignCrop(image, face_box)
+        return aligned_face
+
+    def extract_feature(self, image: np.ndarray, face_box: np.ndarray) -> np.ndarray:
+        """
+        Extract 128-dimensional L2-normalized embedding vector from face.
+        """
+        aligned_face = self.align_face(image, face_box)
+        feature = self.recognizer.feature(aligned_face)
+        # Flatten to 1D float32 array
+        return feature.flatten().astype(np.float32)
+
+    def match(self, feature1: np.ndarray, feature2: np.ndarray, metric: str = "cosine") -> float:
+        """
+        Compare two 128-d feature embeddings.
+        metric: 'cosine' (higher is more similar, threshold ~0.363)
+                'l2' (lower is more similar, threshold ~1.128)
+        """
+        f1 = feature1.reshape(1, -1)
+        f2 = feature2.reshape(1, -1)
+        if metric.lower() == "cosine":
+            return float(self.recognizer.match(f1, f2, cv2.FaceRecognizerSF_FR_COSINE))
+        elif metric.lower() == "l2":
+            return float(self.recognizer.match(f1, f2, cv2.FaceRecognizerSF_FR_NORM_L2))
+        else:
+            raise ValueError(f"Unknown metric '{metric}'. Choose 'cosine' or 'l2'.")
+
+    def is_same_person(self, feature1: np.ndarray, feature2: np.ndarray, metric: str = "cosine") -> bool:
+        score = self.match(feature1, feature2, metric)
+        if metric.lower() == "cosine":
+            return score >= self.cosine_threshold
+        else:
+            return score <= self.l2_threshold
+
+
+def get_models(config_path: str = "config.yaml") -> ModelLoader:
+    """Module-level accessor for the singleton ModelLoader."""
+    return ModelLoader(config_path)

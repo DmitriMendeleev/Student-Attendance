@@ -1,0 +1,1024 @@
+"""
+db.py
+SQLite database layer for the facial recognition attendance system.
+Adapted to the Phase 3 schema:
+  - students (
+      student_ref_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      roll_no TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      embeddings BLOB NOT NULL,   -- Packed (5, 128) float32 array (2,560 bytes)
+      thumbnail BLOB NOT NULL,    -- JPEG-encoded 112x112 face chip (~2-3 KB)
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  - sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, session_name, session_date, created_at)
+  - attendance (session_id, roll_no, timestamp, confidence, status, PRIMARY KEY (session_id, roll_no))
+"""
+
+import os
+import sqlite3
+import numpy as np
+import yaml
+
+DEFAULT_DB_PATH = "attendance.db"
+
+
+def get_db_path_from_config(config_path: str = "config.yaml") -> str:
+    if os.path.exists(config_path):
+        try:
+            with open(config_path, "r") as f:
+                cfg = yaml.safe_load(f)
+                if cfg and "database" in cfg and "path" in cfg["database"]:
+                    return cfg["database"]["path"]
+        except Exception:
+            pass
+    return DEFAULT_DB_PATH
+
+
+def get_connection(db_path: str = None) -> sqlite3.Connection:
+    """Obtain a SQLite database connection with row factory and foreign keys enabled."""
+    if db_path is None:
+        db_path = get_db_path_from_config()
+
+    parent_dir = os.path.dirname(os.path.abspath(db_path))
+    if parent_dir and not os.path.exists(parent_dir):
+        os.makedirs(parent_dir, exist_ok=True)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db(db_path: str = None):
+    """
+    Initializes all relational tables per Phase 5 Data model.
+    Applies integrity patches:
+      - PRAGMA foreign_keys = ON;
+      - UNIQUE constraint on students(roll_no)
+      - Natural composite PRIMARY KEY (session_id, student_ref_id) on attendance with UNIQUE(session_id, roll_no)
+      - Sticky manual tracking: attendance.manual BOOLEAN DEFAULT 0
+      - ON DELETE CASCADE from students and sessions to attendance and needs_review
+      - Binary BLOB storage for packed (5, 128) float32 embeddings
+      - JPEG-encoded thumbnail BLOB storage
+      - needs_review queue for quality gates, thin-margin/low-conf candidates, and duplicates
+    """
+    conn = get_connection(db_path)
+    with conn:
+        # 1. Students (Phase 3 schema)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS students (
+                student_ref_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                roll_no TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                embeddings BLOB NOT NULL,
+                thumbnail BLOB NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        # 2. Attendance Sessions
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_name TEXT NOT NULL,
+                session_date DATE NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        # Check if attendance table exists and needs migration to Phase 5 schema
+        table_info = conn.execute("PRAGMA table_info(attendance);").fetchall()
+        col_names = [col[1] for col in table_info]
+        if table_info and "student_ref_id" not in col_names:
+            # Migrate attendance table
+            conn.execute("""
+                CREATE TABLE attendance_migrated (
+                    session_id INTEGER NOT NULL,
+                    roll_no TEXT NOT NULL,
+                    student_ref_id INTEGER NOT NULL,
+                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    confidence REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PRESENT',
+                    manual BOOLEAN NOT NULL DEFAULT 0,
+                    PRIMARY KEY (session_id, student_ref_id),
+                    UNIQUE (session_id, roll_no),
+                    FOREIGN KEY (roll_no) REFERENCES students(roll_no) ON DELETE CASCADE,
+                    FOREIGN KEY (student_ref_id) REFERENCES students(student_ref_id) ON DELETE CASCADE,
+                    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+            """)
+            conn.execute("""
+                INSERT OR IGNORE INTO attendance_migrated (session_id, roll_no, student_ref_id, timestamp, confidence, status, manual)
+                SELECT a.session_id, a.roll_no, s.student_ref_id, a.timestamp, a.confidence, a.status, 0
+                FROM attendance a
+                JOIN students s ON a.roll_no = s.roll_no;
+            """)
+            conn.execute("DROP TABLE attendance;")
+            conn.execute("ALTER TABLE attendance_migrated RENAME TO attendance;")
+        else:
+            # 3. Attendance Records (Phase 5 schema with student_ref_id and manual flag)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS attendance (
+                    session_id INTEGER NOT NULL,
+                    roll_no TEXT NOT NULL,
+                    student_ref_id INTEGER NOT NULL,
+                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    confidence REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PRESENT',
+                    manual BOOLEAN NOT NULL DEFAULT 0,
+                    PRIMARY KEY (session_id, student_ref_id),
+                    UNIQUE (session_id, roll_no),
+                    FOREIGN KEY (roll_no) REFERENCES students(roll_no) ON DELETE CASCADE,
+                    FOREIGN KEY (student_ref_id) REFERENCES students(student_ref_id) ON DELETE CASCADE,
+                    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+            """)
+
+        # 4. Needs Review Table (Phase 5)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS needs_review (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                source_photo_path TEXT NOT NULL,
+                face_x INTEGER NOT NULL,
+                face_y INTEGER NOT NULL,
+                face_w INTEGER NOT NULL,
+                face_h INTEGER NOT NULL,
+                candidate_roll_no TEXT,
+                candidate_student_ref_id INTEGER,
+                confidence REAL,
+                margin REAL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'UNRESOLVED',
+                resolved_roll_no TEXT,
+                resolved_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+                FOREIGN KEY (candidate_roll_no) REFERENCES students(roll_no) ON DELETE SET NULL,
+                FOREIGN KEY (candidate_student_ref_id) REFERENCES students(student_ref_id) ON DELETE SET NULL
+            );
+        """)
+
+        # 5. Audit Log Table (Phase 6)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER,
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT,
+                previous_value TEXT,
+                new_value TEXT,
+                reason TEXT NOT NULL,
+                performed_by TEXT DEFAULT 'admin',
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+        """)
+
+        # 6. Rejected Faces Table (Phase 6 - Feedstock for Phase 7 Impostors)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS rejected_faces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                source_photo_path TEXT NOT NULL,
+                face_x INTEGER NOT NULL,
+                face_y INTEGER NOT NULL,
+                face_w INTEGER NOT NULL,
+                face_h INTEGER NOT NULL,
+                embedding BLOB,
+                rejection_reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+        """)
+
+        # Indices for efficient querying
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_students_roll_no ON students(roll_no);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_attendance_student_session ON attendance(student_ref_id, session_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_attendance_roll_no ON attendance(roll_no);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_attendance_session ON attendance(session_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_needs_review_session ON needs_review(session_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_needs_review_lookup ON needs_review(session_id, source_photo_path, status);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_log_session ON audit_log(session_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_rejected_faces_session ON rejected_faces(session_id);")
+    conn.close()
+
+
+def enroll_student(
+    roll_no: str,
+    name: str,
+    embeddings: np.ndarray,
+    thumbnail: bytes,
+    db_path: str = None,
+) -> int:
+    """
+    Store student record with packed (5, 128) float32 embeddings and JPEG thumbnail.
+    
+    Args:
+        roll_no: Unique roll number string.
+        name: Full student name.
+        embeddings: numpy array of shape (5, 128) and dtype float32 (or convertible).
+                    The 5 captures are NOT averaged.
+        thumbnail: JPEG-encoded byte buffer.
+        db_path: Optional path to SQLite database.
+        
+    Returns:
+        student_ref_id: Generated primary key ID.
+        
+    Raises:
+        ValueError: If embeddings shape is not (5, 128) or thumbnail is empty.
+        sqlite3.IntegrityError: If roll_no violates UNIQUE constraint.
+    """
+    if embeddings is None:
+        raise ValueError("Embeddings matrix cannot be None.")
+
+    emb_arr = np.asarray(embeddings, dtype=np.float32)
+    if emb_arr.shape != (5, 128):
+        raise ValueError(f"Expected embeddings shape (5, 128), got {emb_arr.shape}")
+
+    if not isinstance(thumbnail, (bytes, bytearray)) or len(thumbnail) == 0:
+        raise ValueError("Thumbnail must be a non-empty bytes object.")
+
+    blob_embeddings = emb_arr.tobytes()
+    blob_thumbnail = bytes(thumbnail)
+
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO students (roll_no, name, embeddings, thumbnail)
+                VALUES (?, ?, ?, ?);
+                """,
+                (roll_no.strip(), name.strip(), blob_embeddings, blob_thumbnail)
+            )
+            return cursor.lastrowid
+    finally:
+        conn.close()
+
+
+def get_student(roll_no: str, db_path: str = None) -> dict:
+    """
+    Retrieve single student record by roll_no.
+    Unpacks (5, 128) embeddings matrix.
+    """
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT student_ref_id, roll_no, name, embeddings, thumbnail, created_at
+            FROM students
+            WHERE roll_no = ?;
+            """,
+            (roll_no.strip(),)
+        ).fetchone()
+
+        if row is None:
+            return None
+
+        emb_matrix = np.frombuffer(row["embeddings"], dtype=np.float32).reshape(5, 128)
+        return {
+            "student_ref_id": row["student_ref_id"],
+            "roll_no": row["roll_no"],
+            "name": row["name"],
+            "embeddings": emb_matrix,
+            "thumbnail": row["thumbnail"],
+            "created_at": row["created_at"],
+        }
+    finally:
+        conn.close()
+
+
+def get_all_students(db_path: str = None) -> list:
+    """
+    Retrieve all enrolled students with unpacked embeddings and thumbnail metadata.
+    Returns:
+        List of dicts: [
+            {
+                'student_ref_id': int,
+                'roll_no': str,
+                'name': str,
+                'embeddings': np.ndarray (5, 128),
+                'thumbnail': bytes,
+                'thumbnail_size': int,
+                'created_at': str
+            }, ...
+        ]
+    """
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT student_ref_id, roll_no, name, embeddings, thumbnail, created_at
+            FROM students
+            ORDER BY student_ref_id ASC;
+            """
+        ).fetchall()
+
+        results = []
+        for r in rows:
+            emb_matrix = np.frombuffer(r["embeddings"], dtype=np.float32).reshape(5, 128)
+            results.append({
+                "student_ref_id": r["student_ref_id"],
+                "roll_no": r["roll_no"],
+                "name": r["name"],
+                "embeddings": emb_matrix,
+                "thumbnail": r["thumbnail"],
+                "thumbnail_size": len(r["thumbnail"]),
+                "created_at": r["created_at"],
+            })
+        return results
+    finally:
+        conn.close()
+
+
+def delete_student(roll_no: str, db_path: str = None) -> bool:
+    """
+    Delete student by roll_no. Cascades to attendance records.
+    """
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute("DELETE FROM students WHERE roll_no = ?;", (roll_no.strip(),))
+            return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def create_session(session_name: str, session_date: str = None, db_path: str = None) -> int:
+    """
+    Create a new attendance session.
+    """
+    import datetime
+    if session_date is None:
+        session_date = datetime.date.today().isoformat()
+
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                "INSERT INTO sessions (session_name, session_date) VALUES (?, ?);",
+                (session_name.strip(), session_date)
+            )
+            return cursor.lastrowid
+    finally:
+        conn.close()
+
+
+def find_session(session_name: str, session_date: str = None, db_path: str = None) -> dict:
+    """Finds existing session by name (and date if provided)."""
+    conn = get_connection(db_path)
+    try:
+        if session_date is not None:
+            row = conn.execute(
+                "SELECT id, session_name, session_date, created_at FROM sessions WHERE session_name = ? AND session_date = ?;",
+                (session_name.strip(), session_date.strip())
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT id, session_name, session_date, created_at FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1;",
+                (session_name.strip(),)
+            ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_or_create_session(session_name: str, session_date: str, db_path: str = None) -> tuple:
+    """
+    Finds or creates session.
+    Returns (session_id: int, created: bool).
+    """
+    existing = find_session(session_name, session_date, db_path)
+    if existing:
+        return existing["id"], False
+    session_id = create_session(session_name, session_date, db_path)
+    return session_id, True
+
+
+def get_session(session_id: int, db_path: str = None) -> dict:
+    """Retrieve session details by ID."""
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            "SELECT id, session_name, session_date, created_at FROM sessions WHERE id = ?;",
+            (session_id,)
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def record_attendance_sticky(
+    session_id: int,
+    roll_no: str,
+    student_ref_id: int,
+    confidence: float,
+    status: str = "PRESENT",
+    db_path: str = None,
+) -> bool:
+    """
+    Record attendance with sticky manual protection and first auto-write win.
+    Uses ON CONFLICT(session_id, student_ref_id) DO NOTHING.
+    Returns True if row was inserted, False if row already existed (kept untouched).
+    """
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO attendance (session_id, roll_no, student_ref_id, timestamp, confidence, status, manual)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, 0)
+                ON CONFLICT(session_id, student_ref_id) DO NOTHING;
+                """,
+                (session_id, roll_no.strip(), int(student_ref_id), float(confidence), status)
+            )
+            return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def mark_attendance(
+    session_id: int,
+    roll_no: str,
+    confidence: float,
+    status: str = "PRESENT",
+    student_ref_id: int = None,
+    db_path: str = None,
+) -> bool:
+    """
+    Backward-compatible wrapper around record_attendance_sticky.
+    Resolves student_ref_id from roll_no if omitted.
+    """
+    if student_ref_id is None:
+        st = get_student(roll_no, db_path=db_path)
+        if st is not None:
+            student_ref_id = st["student_ref_id"]
+        else:
+            raise ValueError(f"Student with roll_no '{roll_no}' not found.")
+    return record_attendance_sticky(
+        session_id=session_id,
+        roll_no=roll_no,
+        student_ref_id=student_ref_id,
+        confidence=confidence,
+        status=status,
+        db_path=db_path,
+    )
+
+
+def check_needs_review_exists(
+    session_id: int,
+    source_photo_path: str,
+    face_box: tuple,
+    db_path: str = None,
+) -> tuple:
+    """
+    Checks if an unresolved needs_review row already exists for this exact face in this photo and session.
+    face_box: (x, y, w, h)
+    Returns:
+        (exists: bool, row_id: int or None)
+    """
+    x, y, w, h = [int(v) for v in face_box[:4]]
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT id FROM needs_review
+            WHERE session_id = ?
+              AND source_photo_path = ?
+              AND face_x = ? AND face_y = ? AND face_w = ? AND face_h = ?;
+            """,
+            (session_id, source_photo_path, x, y, w, h)
+        ).fetchone()
+        if row is not None:
+            return True, row["id"]
+        return False, None
+    finally:
+        conn.close()
+
+
+def insert_needs_review(
+    session_id: int,
+    source_photo_path: str,
+    face_box: tuple,
+    candidate_roll_no: str = None,
+    candidate_student_ref_id: int = None,
+    confidence: float = 0.0,
+    margin: float = 0.0,
+    reason: str = "unspecified",
+    db_path: str = None,
+) -> tuple:
+    """
+    Inserts a row into needs_review if not already present as UNRESOLVED.
+    Returns:
+        (row_id: int, inserted: bool)
+    """
+    exists, existing_id = check_needs_review_exists(session_id, source_photo_path, face_box, db_path)
+    if exists:
+        return existing_id, False
+
+    x, y, w, h = [int(v) for v in face_box[:4]]
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO needs_review (
+                    session_id, source_photo_path, face_x, face_y, face_w, face_h,
+                    candidate_roll_no, candidate_student_ref_id, confidence, margin,
+                    reason, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNRESOLVED');
+                """,
+                (
+                    session_id,
+                    source_photo_path,
+                    x, y, w, h,
+                    candidate_roll_no,
+                    candidate_student_ref_id,
+                    float(confidence) if confidence is not None else 0.0,
+                    float(margin) if margin is not None else 0.0,
+                    reason,
+                )
+            )
+            return cursor.lastrowid, True
+    finally:
+        conn.close()
+
+
+def get_needs_review_records(session_id: int = None, status: str = None, db_path: str = None) -> list:
+    """Retrieve needs_review records, optionally filtered by session or status."""
+    conn = get_connection(db_path)
+    try:
+        query = "SELECT * FROM needs_review WHERE 1=1"
+        params = []
+        if session_id is not None:
+            query += " AND session_id = ?"
+            params.append(session_id)
+        if status is not None:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY id ASC;"
+        rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_session_coverage(session_id: int, db_path: str = None) -> dict:
+    """
+    Computes session coverage per Requirement 9:
+      - Enrolled: all students in database
+      - Present: matched students in attendance for this session
+      - Review-assigned: students appearing as candidates in UNRESOLVED needs_review
+      - Derived Absent: Enrolled - Present - Review-assigned
+      - Zero-candidate: enrolled students never appearing as a candidate for ANY face in the session
+    """
+    all_students = get_all_students(db_path)
+    enrolled_by_roll = {s["roll_no"]: s for s in all_students}
+
+    conn = get_connection(db_path)
+    try:
+        # Present students
+        present_rows = conn.execute(
+            """
+            SELECT a.roll_no, a.student_ref_id, s.name, a.confidence, a.manual, a.timestamp
+            FROM attendance a
+            JOIN students s ON a.roll_no = s.roll_no
+            WHERE a.session_id = ? AND a.status = 'PRESENT'
+            ORDER BY a.roll_no ASC;
+            """,
+            (session_id,)
+        ).fetchall()
+        # Separate auto-marked PRESENT vs manual/review-assigned PRESENT
+        auto_present_rows = [r for r in present_rows if not r["manual"]]
+        manual_rows = [r for r in present_rows if r["manual"]]
+
+        auto_present_rolls = set(r["roll_no"] for r in auto_present_rows)
+        manual_rolls = set(r["roll_no"] for r in manual_rows)
+        present_rolls = auto_present_rolls | manual_rolls
+
+        # Review candidate students (UNRESOLVED)
+        review_rows = conn.execute(
+            """
+            SELECT DISTINCT candidate_roll_no
+            FROM needs_review
+            WHERE session_id = ? AND candidate_roll_no IS NOT NULL AND status = 'UNRESOLVED';
+            """,
+            (session_id,)
+        ).fetchall()
+        review_rolls = set(r["candidate_roll_no"] for r in review_rows)
+
+        # All candidate appearances (even resolved or in review) across session to determine zero-candidate students
+        all_candidate_rows = conn.execute(
+            """
+            SELECT DISTINCT candidate_roll_no
+            FROM needs_review
+            WHERE session_id = ? AND candidate_roll_no IS NOT NULL;
+            """,
+            (session_id,)
+        ).fetchall()
+        all_session_candidate_rolls = present_rolls | set(r["candidate_roll_no"] for r in all_candidate_rows)
+
+        # Derived absent: enrolled - present - review
+        absent_rolls = sorted(list(set(enrolled_by_roll.keys()) - present_rolls - review_rolls))
+        zero_candidate_rolls = sorted(list(set(enrolled_by_roll.keys()) - all_session_candidate_rolls))
+
+        return {
+            "enrolled_count": len(enrolled_by_roll),
+            "present_count": len(present_rolls),
+            "auto_present_count": len(auto_present_rolls),
+            "manual_count": len(manual_rolls),
+            "needs_review_count": len(review_rolls),
+            "derived_absent_count": len(absent_rolls),
+            "present_students": [dict(r) for r in present_rows],
+            "auto_present_students": [dict(r) for r in auto_present_rows],
+            "manual_students": [dict(r) for r in manual_rows],
+            "review_roll_nos": sorted(list(review_rolls)),
+            "derived_absent_students": [
+                {"roll_no": r, "name": enrolled_by_roll[r]["name"], "student_ref_id": enrolled_by_roll[r]["student_ref_id"]}
+                for r in absent_rolls
+            ],
+            "zero_candidate_students": [
+                {"roll_no": r, "name": enrolled_by_roll[r]["name"], "student_ref_id": enrolled_by_roll[r]["student_ref_id"]}
+                for r in zero_candidate_rolls
+            ],
+        }
+    finally:
+        conn.close()
+
+
+def get_attendance_records(session_id: int = None, db_path: str = None) -> list:
+    """
+    Retrieve attendance records, optionally filtered by session.
+    """
+    conn = get_connection(db_path)
+    try:
+        if session_id is not None:
+            query = """
+                SELECT a.session_id, a.roll_no, a.student_ref_id, s.name, a.confidence, a.status, a.manual, a.timestamp, sess.session_name
+                FROM attendance a
+                JOIN students s ON a.roll_no = s.roll_no
+                LEFT JOIN sessions sess ON a.session_id = sess.id
+                WHERE a.session_id = ?
+                ORDER BY a.timestamp DESC;
+            """
+            rows = conn.execute(query, (session_id,)).fetchall()
+        else:
+            query = """
+                SELECT a.session_id, a.roll_no, a.student_ref_id, s.name, a.confidence, a.status, a.manual, a.timestamp, sess.session_name
+                FROM attendance a
+                JOIN students s ON a.roll_no = s.roll_no
+                LEFT JOIN sessions sess ON a.session_id = sess.id
+                ORDER BY a.timestamp DESC;
+            """
+            rows = conn.execute(query).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+# -----------------------------------------------------------------------------
+# Phase 6: Dashboard, Review Actions, Audit Logging & Feedstock Helpers
+# -----------------------------------------------------------------------------
+
+def log_audit(
+    session_id: int,
+    action: str,
+    target_type: str,
+    target_id: str,
+    previous_value: str,
+    new_value: str,
+    reason: str,
+    performed_by: str = "admin",
+    db_path: str = None,
+) -> int:
+    """Insert an audit log entry."""
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cur = conn.execute(
+                """
+                INSERT INTO audit_log (
+                    session_id, action, target_type, target_id, previous_value, new_value, reason, performed_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    session_id,
+                    action,
+                    target_type,
+                    str(target_id) if target_id is not None else None,
+                    str(previous_value) if previous_value is not None else None,
+                    str(new_value) if new_value is not None else None,
+                    reason,
+                    performed_by,
+                )
+            )
+            return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def record_rejected_face(
+    session_id: int,
+    source_photo_path: str,
+    face_box: tuple,
+    rejection_reason: str,
+    embedding: np.ndarray = None,
+    db_path: str = None,
+) -> int:
+    """Store rejected face crop as impostor feedstock for Phase 7."""
+    x, y, w, h = [int(v) for v in face_box[:4]]
+    emb_blob = embedding.astype(np.float32).tobytes() if embedding is not None else None
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cur = conn.execute(
+                """
+                INSERT INTO rejected_faces (
+                    session_id, source_photo_path, face_x, face_y, face_w, face_h, embedding, rejection_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (session_id, source_photo_path, x, y, w, h, emb_blob, rejection_reason)
+            )
+            return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def get_unresolved_needs_review(session_id: int, db_path: str = None) -> list:
+    """Retrieve all UNRESOLVED needs_review items for a session."""
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT nr.*, s.name as candidate_name
+            FROM needs_review nr
+            LEFT JOIN students s ON nr.candidate_roll_no = s.roll_no
+            WHERE nr.session_id = ? AND nr.status = 'UNRESOLVED'
+            ORDER BY nr.id ASC;
+            """,
+            (session_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_needs_review_item(review_id: int, db_path: str = None) -> dict:
+    """Retrieve a single needs_review item by ID."""
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT nr.*, s.name as candidate_name
+            FROM needs_review nr
+            LEFT JOIN students s ON nr.candidate_roll_no = s.roll_no
+            WHERE nr.id = ?;
+            """,
+            (review_id,)
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def resolve_needs_review_assigned(
+    review_id: int,
+    session_id: int,
+    roll_no: str,
+    reason: str,
+    performed_by: str = "admin",
+    db_path: str = None,
+) -> bool:
+    """
+    Human assignment action:
+    1. Looks up student_ref_id.
+    2. Writes/updates attendance row with status='PRESENT', manual=1.
+    3. Marks needs_review row as RESOLVED.
+    4. Records entry in audit_log.
+    """
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            st = conn.execute("SELECT student_ref_id, name FROM students WHERE roll_no = ?;", (roll_no,)).fetchone()
+            if not st:
+                raise ValueError(f"Student '{roll_no}' does not exist.")
+            student_ref_id = st["student_ref_id"]
+
+            rev = conn.execute("SELECT * FROM needs_review WHERE id = ?;", (review_id,)).fetchone()
+            if not rev:
+                raise ValueError(f"needs_review item #{review_id} not found.")
+
+            prev_att = conn.execute(
+                "SELECT status, manual FROM attendance WHERE session_id = ? AND student_ref_id = ?;",
+                (session_id, student_ref_id)
+            ).fetchone()
+            prev_status = prev_att["status"] if prev_att else "UNRECORDED"
+
+            # Upsert attendance row with manual=1
+            conn.execute(
+                """
+                INSERT INTO attendance (session_id, roll_no, student_ref_id, timestamp, confidence, status, manual)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, 'PRESENT', 1)
+                ON CONFLICT(session_id, student_ref_id) DO UPDATE SET
+                    status = 'PRESENT',
+                    manual = 1,
+                    timestamp = CURRENT_TIMESTAMP;
+                """,
+                (session_id, roll_no, student_ref_id, float(rev["confidence"]) if rev["confidence"] else 1.0)
+            )
+
+            # Update review status
+            conn.execute(
+                """
+                UPDATE needs_review
+                SET status = 'RESOLVED', resolved_roll_no = ?, resolved_at = CURRENT_TIMESTAMP
+                WHERE id = ?;
+                """,
+                (roll_no, review_id)
+            )
+
+            # Audit log
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    session_id, action, target_type, target_id, previous_value, new_value, reason, performed_by
+                ) VALUES (?, 'ASSIGN_ROLL_NO', 'NEEDS_REVIEW', ?, ?, ?, ?, ?);
+                """,
+                (session_id, str(review_id), f"status={prev_status}", f"roll_no={roll_no},status=PRESENT,manual=1", reason, performed_by)
+            )
+            return True
+    finally:
+        conn.close()
+
+
+def resolve_needs_review_rejected(
+    review_id: int,
+    session_id: int,
+    reason: str,
+    embedding: np.ndarray = None,
+    performed_by: str = "admin",
+    db_path: str = None,
+) -> bool:
+    """
+    Human rejection action:
+    1. Records face in rejected_faces.
+    2. Marks needs_review row as REJECTED.
+    3. Records entry in audit_log.
+    """
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            rev = conn.execute("SELECT * FROM needs_review WHERE id = ?;", (review_id,)).fetchone()
+            if not rev:
+                raise ValueError(f"needs_review item #{review_id} not found.")
+
+            emb_blob = embedding.astype(np.float32).tobytes() if embedding is not None else None
+
+            # Insert into rejected_faces
+            conn.execute(
+                """
+                INSERT INTO rejected_faces (
+                    session_id, source_photo_path, face_x, face_y, face_w, face_h, embedding, rejection_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (session_id, rev["source_photo_path"], rev["face_x"], rev["face_y"], rev["face_w"], rev["face_h"], emb_blob, reason)
+            )
+
+            # Mark review as REJECTED
+            conn.execute(
+                """
+                UPDATE needs_review
+                SET status = 'REJECTED', resolved_at = CURRENT_TIMESTAMP
+                WHERE id = ?;
+                """,
+                (review_id,)
+            )
+
+            # Audit log
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    session_id, action, target_type, target_id, previous_value, new_value, reason, performed_by
+                ) VALUES (?, 'REJECT_FACE', 'NEEDS_REVIEW', ?, 'UNRESOLVED', 'REJECTED', ?, ?);
+                """,
+                (session_id, str(review_id), reason, performed_by)
+            )
+            return True
+    finally:
+        conn.close()
+
+
+def update_attendance_manual(
+    session_id: int,
+    roll_no: str,
+    new_status: str,
+    reason: str,
+    performed_by: str = "admin",
+    db_path: str = None,
+) -> bool:
+    """
+    Manual override of attendance status with mandatory reason.
+    """
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            st = conn.execute("SELECT student_ref_id FROM students WHERE roll_no = ?;", (roll_no,)).fetchone()
+            if not st:
+                raise ValueError(f"Student with roll_no '{roll_no}' does not exist.")
+            student_ref_id = st["student_ref_id"]
+
+            row = conn.execute(
+                "SELECT status, manual FROM attendance WHERE session_id = ? AND student_ref_id = ?;",
+                (session_id, student_ref_id)
+            ).fetchone()
+
+            prev_status = row["status"] if row else "UNRECORDED"
+
+            conn.execute(
+                """
+                INSERT INTO attendance (session_id, roll_no, student_ref_id, timestamp, confidence, status, manual)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP, 1.0, ?, 1)
+                ON CONFLICT(session_id, student_ref_id) DO UPDATE SET
+                    status = ?,
+                    manual = 1,
+                    timestamp = CURRENT_TIMESTAMP;
+                """,
+                (session_id, roll_no, student_ref_id, new_status, new_status)
+            )
+
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    session_id, action, target_type, target_id, previous_value, new_value, reason, performed_by
+                ) VALUES (?, 'MANUAL_EDIT', 'ATTENDANCE', ?, ?, ?, ?, ?);
+                """,
+                (session_id, roll_no, f"status={prev_status}", f"status={new_status},manual=1", reason, performed_by)
+            )
+            return True
+    finally:
+        conn.close()
+
+
+def stream_attendance_csv(session_id: int, db_path: str = None):
+    """
+    Streams CSV rows via generator using cursor.fetchmany(100) (never fetchall).
+    Columns: session_id, session_name, session_date, roll_no, name, timestamp, confidence, status, manual.
+    """
+    import io
+    import csv
+
+    conn = get_connection(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT 
+                s.id AS session_id,
+                s.session_name,
+                s.session_date,
+                st.roll_no,
+                st.name,
+                COALESCE(a.timestamp, '') AS timestamp,
+                COALESCE(a.confidence, 0.0) AS confidence,
+                COALESCE(a.status, 'ABSENT') AS status,
+                COALESCE(a.manual, 0) AS manual
+            FROM students st
+            CROSS JOIN sessions s ON s.id = ?
+            LEFT JOIN attendance a ON a.session_id = s.id AND (a.student_ref_id = st.student_ref_id OR a.roll_no = st.roll_no)
+            ORDER BY st.roll_no ASC;
+            """,
+            (session_id,)
+        )
+
+        headers = ["session_id", "session_name", "session_date", "roll_no", "name", "timestamp", "confidence", "status", "manual"]
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(headers)
+        yield output.getvalue()
+        output.seek(0)
+        output.truncate(0)
+
+        while True:
+            rows = cur.fetchmany(100)
+            if not rows:
+                break
+            for r in rows:
+                writer.writerow([
+                    r["session_id"],
+                    r["session_name"],
+                    r["session_date"],
+                    r["roll_no"],
+                    r["name"],
+                    r["timestamp"],
+                    f"{r['confidence']:.4f}",
+                    r["status"],
+                    r["manual"],
+                ])
+            yield output.getvalue()
+            output.seek(0)
+            output.truncate(0)
+    finally:
+        conn.close()
+

@@ -1,0 +1,86 @@
+{
+  "mode": "REAL",
+  "warning": "REAL DATA CALIBRATION. Ready for production.",
+  "timestamp": "2026-09-09T17:13:39.549482+00:00",
+  "threshold": 0.81,
+  "margin": 0.15,
+  "target_far": 0.01,
+  "achieved_far": 0.0,
+  "achieved_tar": 1.0,
+  "dataset": {
+    "num_physical_identities": 5,
+    "num_genuine_pairs": 5,
+    "num_manual_genuine_pairs_excluded": 1,
+    "num_impostor_pairs": 34
+  },
+  "genuine_distribution": {
+    "count": 5,
+    "mean": 0.9037898182868958,
+    "std": 0.04658042639493942,
+    "min": 0.8117956519126892,
+    "p25": 0.9146194458007812,
+    "median": 0.9249170422554016,
+    "p75": 0.9306554198265076,
+    "max": 0.9369614124298096
+  },
+  "impostor_distribution": {
+    "count": 34,
+    "mean": 0.3645184338092804,
+    "std": 0.2674960196018219,
+    "min": -0.05272851139307022,
+    "p25": 0.10579875111579895,
+    "median": 0.32948583364486694,
+    "p75": 0.6296259760856628,
+    "max": 0.7562606930732727
+  },
+  "deltas_from_synthetic": {
+    "delta_threshold": 0.02,
+    "delta_margin": 0.0,
+    "delta_mu_genuine": -0.0563,
+    "delta_mu_impostor": -0.0879
+  },
+  "history": [
+    {
+      "mode": "SYNTHETIC \u2014 DO NOT SHIP",
+      "warning": "SYNTHETIC \u2014 DO NOT SHIP: Calibrated exclusively on synthetic augmentation dataset. Must be re-calibrated on real data in Phase 7.",
+      "timestamp": "2026-09-09T00:17:03.348258+00:00",
+      "threshold": 0.79,
+      "margin": 0.15,
+      "target_far": 0.01,
+      "achieved_far": 0.0,
+      "achieved_tar": 1.0,
+      "query_level_far": 0.0,
+      "pool_level_far": 0.012,
+      "tar_achieved": 1.0,
+      "dataset": {
+        "num_students": 10,
+        "num_physical_identities": 5,
+        "num_genuine_pairs": 225,
+        "num_impostor_pairs": 1000,
+        "num_query_evaluations": 53,
+        "num_impostor_evaluations": 212
+      },
+      "pool_level_1pct_threshold": 0.7518,
+      "genuine_distribution": {
+        "count": 225,
+        "mean": 0.9601268172264099,
+        "std": 0.03220631554722786,
+        "min": 0.8479467630386353,
+        "p25": 0.9393984079360962,
+        "median": 0.9701725244522095,
+        "p75": 0.9825723171234131,
+        "max": 1.0
+      },
+      "impostor_distribution": {
+        "count": 1000,
+        "mean": 0.45237278938293457,
+        "std": 0.20018944144248962,
+        "min": 0.10571087896823883,
+        "p25": 0.25318145751953125,
+        "median": 0.506882905960083,
+        "p75": 0.6348162889480591,
+        "max": 0.760358989238739
+      }
+    }
+  ]
+}

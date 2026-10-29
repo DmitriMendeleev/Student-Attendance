@@ -1,0 +1,50 @@
+# Configuration for Face Attendance System (Template)
+
+models:
+  yunet:
+    name: "face_detection_yunet_2023mar.onnx"
+    path: "models/face_detection_yunet_2023mar.onnx"
+    primary:
+      url: "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+      sha256: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+    fallback:
+      url: "https://huggingface.co/opencv/opencv_zoo/resolve/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+      sha256: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+    conf_threshold: 0.8
+    nms_threshold: 0.3
+    top_k: 5000
+    input_size: [320, 320]
+  sface:
+    name: "face_recognition_sface_2021dec.onnx"
+    path: "models/face_recognition_sface_2021dec.onnx"
+    primary:
+      url: "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx"
+      sha256: "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+    fallback:
+      url: "https://huggingface.co/opencv/opencv_zoo/resolve/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx"
+      sha256: "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+    cosine_threshold: 0.363
+    l2_threshold: 1.128
+
+database:
+  path: "attendance.db"
+
+intake:
+  output_dir: "data/intake"
+  supported_formats:
+    - ".jpg"
+    - ".jpeg"
+    - ".png"
+    - ".heic"
+    - ".HEIC"
+
+batch:
+  min_face_px: 48
+  blur_threshold: 50.0
+  reports_dir: "reports"
+
+dashboard:
+  host: "127.0.0.1"
+  port: 5001
+  password: "admin"
+  secret_key: "change-this-secret-key-in-production"

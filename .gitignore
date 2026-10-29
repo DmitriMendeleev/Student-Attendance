@@ -1,0 +1,28 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Sensitive / biometric data
+*.db
+*.db-wal
+*.db-shm
+data/
+enrollments/
+composites/
+reports/
+uploads/
+session_report.json
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.webp
+*.log
+
+# Models (downloaded by download_models.py)
+*.onnx
+
+# Secrets and local config
+config.yaml
+.env
