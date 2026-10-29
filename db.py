@@ -64,6 +64,12 @@ def init_db(db_path: str = None):
     """
     conn = get_connection(db_path)
     with conn:
+        # Run migrations runner to ensure schema is at latest version
+        try:
+            from migrations.runner import run_migrations
+            run_migrations(db_path or get_db_path_from_config())
+        except Exception as e:
+            pass
         # 1. Students (Phase 3 schema)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS students (
@@ -246,6 +252,7 @@ def enroll_student(
     conn = get_connection(db_path)
     try:
         with conn:
+            # 1. Insert student record
             cursor = conn.execute(
                 """
                 INSERT INTO students (roll_no, name, embeddings, thumbnail)
@@ -253,26 +260,51 @@ def enroll_student(
                 """,
                 (roll_no.strip(), name.strip(), blob_embeddings, blob_thumbnail)
             )
-            return cursor.lastrowid
+            student_ref_id = cursor.lastrowid
+
+            # 2. Insert into normalized face_embeddings table
+            conn.execute(
+                """
+                INSERT INTO face_embeddings (student_id, embedding, thumbnail, model_name, model_version, is_primary, source)
+                VALUES (?, ?, ?, 'sface', '2021dec', 1, 'enrollment');
+                """,
+                (student_ref_id, blob_embeddings, blob_thumbnail)
+            )
+            return student_ref_id
     finally:
         conn.close()
 
 
-def get_student(roll_no: str, db_path: str = None) -> dict:
+def get_student(roll_no: str, db_path: str = None, model_name: str = "sface", model_version: str = "2021dec") -> dict:
     """
     Retrieve single student record by roll_no.
-    Unpacks (5, 128) embeddings matrix.
+    Unpacks (5, 128) embeddings matrix from face_embeddings (with fallback to students table).
     """
     conn = get_connection(db_path)
     try:
-        row = conn.execute(
-            """
-            SELECT student_ref_id, roll_no, name, embeddings, thumbnail, created_at
-            FROM students
-            WHERE roll_no = ?;
-            """,
-            (roll_no.strip(),)
-        ).fetchone()
+        # Check if face_embeddings table exists
+        has_fe = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_embeddings';").fetchone()
+        row = None
+        if has_fe:
+            row = conn.execute(
+                """
+                SELECT s.student_ref_id, s.roll_no, s.name, fe.embedding as embeddings, fe.thumbnail, s.created_at, fe.model_name, fe.model_version
+                FROM students s
+                JOIN face_embeddings fe ON s.student_ref_id = fe.student_id
+                WHERE s.roll_no = ? AND fe.model_name = ? AND fe.model_version = ? AND fe.is_primary = 1;
+                """,
+                (roll_no.strip(), model_name, model_version)
+            ).fetchone()
+
+        if row is None:
+            row = conn.execute(
+                """
+                SELECT student_ref_id, roll_no, name, embeddings, thumbnail, created_at
+                FROM students
+                WHERE roll_no = ?;
+                """,
+                (roll_no.strip(),)
+            ).fetchone()
 
         if row is None:
             return None
@@ -284,37 +316,41 @@ def get_student(roll_no: str, db_path: str = None) -> dict:
             "name": row["name"],
             "embeddings": emb_matrix,
             "thumbnail": row["thumbnail"],
+            "model_name": row["model_name"] if "model_name" in row.keys() else model_name,
+            "model_version": row["model_version"] if "model_version" in row.keys() else model_version,
             "created_at": row["created_at"],
         }
     finally:
         conn.close()
 
 
-def get_all_students(db_path: str = None) -> list:
+def get_all_students(db_path: str = None, model_name: str = "sface", model_version: str = "2021dec") -> list:
     """
     Retrieve all enrolled students with unpacked embeddings and thumbnail metadata.
-    Returns:
-        List of dicts: [
-            {
-                'student_ref_id': int,
-                'roll_no': str,
-                'name': str,
-                'embeddings': np.ndarray (5, 128),
-                'thumbnail': bytes,
-                'thumbnail_size': int,
-                'created_at': str
-            }, ...
-        ]
+    Queries normalized face_embeddings table with fallback to students table.
     """
     conn = get_connection(db_path)
     try:
-        rows = conn.execute(
-            """
-            SELECT student_ref_id, roll_no, name, embeddings, thumbnail, created_at
-            FROM students
-            ORDER BY student_ref_id ASC;
-            """
-        ).fetchall()
+        has_fe = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_embeddings';").fetchone()
+        if has_fe:
+            rows = conn.execute(
+                """
+                SELECT s.student_ref_id, s.roll_no, s.name, fe.embedding as embeddings, fe.thumbnail, s.created_at, fe.model_name, fe.model_version
+                FROM students s
+                JOIN face_embeddings fe ON s.student_ref_id = fe.student_id
+                WHERE fe.model_name = ? AND fe.model_version = ? AND fe.is_primary = 1
+                ORDER BY s.student_ref_id ASC;
+                """,
+                (model_name, model_version)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT student_ref_id, roll_no, name, embeddings, thumbnail, created_at
+                FROM students
+                ORDER BY student_ref_id ASC;
+                """
+            ).fetchall()
 
         results = []
         for r in rows:
@@ -325,7 +361,9 @@ def get_all_students(db_path: str = None) -> list:
                 "name": r["name"],
                 "embeddings": emb_matrix,
                 "thumbnail": r["thumbnail"],
-                "thumbnail_size": len(r["thumbnail"]),
+                "thumbnail_size": len(r["thumbnail"]) if r["thumbnail"] else 0,
+                "model_name": r["model_name"] if "model_name" in r.keys() else model_name,
+                "model_version": r["model_version"] if "model_version" in r.keys() else model_version,
                 "created_at": r["created_at"],
             })
         return results
