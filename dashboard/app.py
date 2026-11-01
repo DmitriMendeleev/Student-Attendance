@@ -2711,7 +2711,7 @@ ENROLL_HTML = """
                 {% for s in students %}
                 <tr class="gallery-row" id="student-row-{{ s.roll_no }}">
                   <td>
-                    <img src="/student/{{ s.student_ref_id }}/thumbnail" class="student-avatar" alt="{{ s.name }}" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'44\\' height=\\'44\\'><rect width=\\'100%\\' height=\\'100%\\' fill=\\'%23334155\\'/><text x=\\'50%\\' y=\\'55%\\' fill=\\'%2394a3b8\\' font-size=\\'14\\' text-anchor=\\'middle\\' dominant-baseline=\\'middle\\'>👤</text></svg>'">
+                    <img src="/student/{{ s.roll_no }}/thumbnail" class="student-avatar" alt="{{ s.name }}" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'44\\' height=\\'44\\'><rect width=\\'100%\\' height=\\'100%\\' fill=\\'%23334155\\'/><text x=\\'50%\\' y=\\'55%\\' fill=\\'%2394a3b8\\' font-size=\\'14\\' text-anchor=\\'middle\\' dominant-baseline=\\'middle\\'>👤</text></svg>'">
                   </td>
                   <td>
                     <div style="font-weight: 700; color: var(--primary); font-size: 0.9rem;">{{ s.roll_no }}</div>
@@ -3177,57 +3177,93 @@ DEFAULT_AVATAR_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="112" heig
   <path d="M26 94c0-16.569 13.431-30 30-30s30 13.431 30 30" fill="#64748b"/>
 </svg>"""
 
-@app.url_defaults
-def add_thumbnail_url_defaults(endpoint, values):
-    if endpoint in ("serve_student_thumbnail", "serve_student_thumbnail_by_roll") and "roll_no" not in values and "student_ref_id" in values:
-        values["roll_no"] = values.pop("student_ref_id")
-
 @app.route("/student/<roll_no>/thumbnail", endpoint="serve_student_thumbnail")
+@app.route("/student/id/<int:student_id>/thumbnail", endpoint="serve_student_thumbnail_by_id")
 @login_required
-def serve_student_thumbnail(roll_no: str):
+def serve_student_thumbnail(roll_no: str = None, student_id: int = None):
     """
     Streams the downsampled JPEG thumbnail BLOB from face_embeddings (where is_primary = 1)
     with an inline SVG fallback if missing.
-    Accepts roll_no or numeric student_ref_id.
+    Prioritizes matching by roll_no. Only falls back to student_ref_id if roll_no yields no student.
     """
-    lookup = str(roll_no).strip()
     conn = get_db()
 
-    # Query face_embeddings where is_primary = 1
+    # 1. If explicit integer student_id route used
+    if student_id is not None:
+        row = conn.execute(
+            """
+            SELECT fe.thumbnail
+            FROM face_embeddings fe
+            WHERE fe.student_id = ? AND fe.thumbnail IS NOT NULL
+            ORDER BY fe.is_primary DESC, fe.id DESC
+            LIMIT 1;
+            """,
+            (student_id,)
+        ).fetchone()
+        if not row or not row["thumbnail"]:
+            row = conn.execute("SELECT thumbnail FROM students WHERE student_ref_id = ?;", (student_id,)).fetchone()
+        if row and row["thumbnail"]:
+            return Response(row["thumbnail"], mimetype="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+        return Response(DEFAULT_AVATAR_SVG, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+    lookup = str(roll_no).strip()
+
+    # 2. Match strictly by roll_no first (primary student identifier)
     row = conn.execute(
         """
         SELECT fe.thumbnail
         FROM face_embeddings fe
         JOIN students s ON fe.student_id = s.student_ref_id
-        WHERE (s.roll_no = ? OR CAST(s.student_ref_id AS TEXT) = ?)
+        WHERE s.roll_no = ?
           AND fe.is_primary = 1
           AND fe.thumbnail IS NOT NULL
         LIMIT 1;
         """,
-        (lookup, lookup)
+        (lookup,)
     ).fetchone()
 
-    # Fallback: any thumbnail from face_embeddings
+    # Fallback 2a: any thumbnail for this roll_no in face_embeddings
     if not row or not row["thumbnail"]:
         row = conn.execute(
             """
             SELECT fe.thumbnail
             FROM face_embeddings fe
             JOIN students s ON fe.student_id = s.student_ref_id
-            WHERE (s.roll_no = ? OR CAST(s.student_ref_id AS TEXT) = ?)
+            WHERE s.roll_no = ?
               AND fe.thumbnail IS NOT NULL
             ORDER BY fe.is_primary DESC, fe.id DESC
             LIMIT 1;
             """,
-            (lookup, lookup)
+            (lookup,)
         ).fetchone()
 
-    # Fallback: thumbnail column in students table
+    # Fallback 2b: students table thumbnail for this roll_no
     if not row or not row["thumbnail"]:
         row = conn.execute(
-            "SELECT thumbnail FROM students WHERE roll_no = ? OR CAST(student_ref_id AS TEXT) = ?;",
-            (lookup, lookup)
+            "SELECT thumbnail FROM students WHERE roll_no = ?;",
+            (lookup,)
         ).fetchone()
+
+    # 3. Only if no student has this roll_no AND lookup is numeric, try student_ref_id
+    if not row or not row["thumbnail"]:
+        if lookup.isdigit():
+            row = conn.execute(
+                """
+                SELECT fe.thumbnail
+                FROM face_embeddings fe
+                WHERE fe.student_id = ?
+                  AND fe.thumbnail IS NOT NULL
+                ORDER BY fe.is_primary DESC, fe.id DESC
+                LIMIT 1;
+                """,
+                (int(lookup),)
+            ).fetchone()
+
+            if not row or not row["thumbnail"]:
+                row = conn.execute(
+                    "SELECT thumbnail FROM students WHERE student_ref_id = ?;",
+                    (int(lookup),)
+                ).fetchone()
 
     if row and row["thumbnail"]:
         return Response(row["thumbnail"], mimetype="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
@@ -3397,7 +3433,7 @@ def enroll_page():
                     "student_ref_id": student_ref_id,
                     "roll_no": roll_no,
                     "name": name,
-                    "thumbnail_url": url_for("serve_student_thumbnail", student_ref_id=student_ref_id),
+                    "thumbnail_url": url_for("serve_student_thumbnail", roll_no=roll_no),
                 })
             flash(msg, "success")
             return redirect(url_for("enroll_page"))
