@@ -160,12 +160,21 @@ def init_db(db_path: str = None):
                 status TEXT NOT NULL DEFAULT 'UNRESOLVED',
                 resolved_roll_no TEXT,
                 resolved_at TIMESTAMP,
+                face_chip BLOB,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
                 FOREIGN KEY (candidate_roll_no) REFERENCES students(roll_no) ON DELETE SET NULL,
                 FOREIGN KEY (candidate_student_ref_id) REFERENCES students(student_ref_id) ON DELETE SET NULL
             );
         """)
+
+        # Ensure face_chip column exists on older tables
+        try:
+            nr_cols = [c[1] for c in conn.execute("PRAGMA table_info(needs_review);").fetchall()]
+            if "face_chip" not in nr_cols:
+                conn.execute("ALTER TABLE needs_review ADD COLUMN face_chip BLOB;")
+        except Exception:
+            pass
 
         # 5. Audit Log Table (Phase 6)
         conn.execute("""
@@ -753,6 +762,7 @@ def insert_needs_review(
     confidence: float = 0.0,
     margin: float = 0.0,
     reason: str = "unspecified",
+    face_chip: bytes = None,
     db_path: str = None,
 ) -> tuple:
     """
@@ -777,25 +787,48 @@ def insert_needs_review(
                     return None, False
 
             x, y, w, h = [int(v) for v in face_box[:4]]
-            cursor = conn.execute(
-                """
-                INSERT INTO needs_review (
-                    session_id, source_photo_path, face_x, face_y, face_w, face_h,
-                    candidate_roll_no, candidate_student_ref_id, confidence, margin,
-                    reason, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNRESOLVED');
-                """,
-                (
-                    session_id,
-                    source_photo_path,
-                    x, y, w, h,
-                    candidate_roll_no,
-                    candidate_student_ref_id,
-                    float(confidence) if confidence is not None else 0.0,
-                    float(margin) if margin is not None else 0.0,
-                    reason,
+            cols = [c[1] for c in conn.execute("PRAGMA table_info(needs_review);").fetchall()]
+            if "face_chip" in cols:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO needs_review (
+                        session_id, source_photo_path, face_x, face_y, face_w, face_h,
+                        candidate_roll_no, candidate_student_ref_id, confidence, margin,
+                        reason, status, face_chip
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNRESOLVED', ?);
+                    """,
+                    (
+                        session_id,
+                        source_photo_path,
+                        x, y, w, h,
+                        candidate_roll_no,
+                        candidate_student_ref_id,
+                        float(confidence) if confidence is not None else 0.0,
+                        float(margin) if margin is not None else 0.0,
+                        reason,
+                        face_chip,
+                    )
                 )
-            )
+            else:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO needs_review (
+                        session_id, source_photo_path, face_x, face_y, face_w, face_h,
+                        candidate_roll_no, candidate_student_ref_id, confidence, margin,
+                        reason, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNRESOLVED');
+                    """,
+                    (
+                        session_id,
+                        source_photo_path,
+                        x, y, w, h,
+                        candidate_roll_no,
+                        candidate_student_ref_id,
+                        float(confidence) if confidence is not None else 0.0,
+                        float(margin) if margin is not None else 0.0,
+                        reason,
+                    )
+                )
             return cursor.lastrowid, True
     finally:
         conn.close()
@@ -1702,4 +1735,258 @@ def rollback_learned_template(
             return True
     finally:
         conn.close()
+
+
+def unassign_review_item(review_id: int, performed_by: str = "admin", db_path: str = None) -> dict:
+    """
+    Rolls back / undoes a manual face assignment:
+    1. Looks up the review item from needs_review.
+    2. Deletes the corresponding attendance record from attendance for this session.
+    3. Resets needs_review.status = 'PENDING', resolved_roll_no = NULL, resolved_at = NULL.
+    4. Deletes any embedding with source IN ('review_approval', 'review_confirmed') and is_primary = 0.
+    5. Records 'MANUAL_UNASSIGN' in audit_log.
+    6. Returns dict with updated session metrics (present, review, absent).
+    """
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            rev = conn.execute("SELECT * FROM needs_review WHERE id = ?;", (review_id,)).fetchone()
+            if not rev:
+                raise ValueError(f"Review item #{review_id} not found.")
+
+            session_id = rev["session_id"]
+            resolved_roll = rev["resolved_roll_no"] or rev["candidate_roll_no"]
+            student_ref_id = rev["candidate_student_ref_id"]
+
+            if resolved_roll:
+                st = conn.execute("SELECT student_ref_id, roll_no FROM students WHERE roll_no = ?;", (resolved_roll,)).fetchone()
+                if st:
+                    student_ref_id = st["student_ref_id"]
+
+            prev_att = None
+            if student_ref_id:
+                prev_att = conn.execute(
+                    "SELECT status, manual FROM attendance WHERE session_id = ? AND student_ref_id = ?;",
+                    (session_id, student_ref_id)
+                ).fetchone()
+                conn.execute(
+                    "DELETE FROM attendance WHERE session_id = ? AND student_ref_id = ?;",
+                    (session_id, student_ref_id)
+                )
+            elif resolved_roll:
+                prev_att = conn.execute(
+                    "SELECT status, manual FROM attendance WHERE session_id = ? AND roll_no = ?;",
+                    (session_id, resolved_roll)
+                ).fetchone()
+                conn.execute(
+                    "DELETE FROM attendance WHERE session_id = ? AND roll_no = ?;",
+                    (session_id, resolved_roll)
+                )
+
+            prev_status = prev_att["status"] if prev_att else "PRESENT"
+
+            # Reset review status to PENDING
+            conn.execute(
+                """
+                UPDATE needs_review
+                SET status = 'PENDING', resolved_roll_no = NULL, resolved_at = NULL
+                WHERE id = ?;
+                """,
+                (review_id,)
+            )
+
+            # Delete any learned embedding with source = 'review_approval' or 'review_confirmed' (is_primary = 0)
+            if student_ref_id:
+                conn.execute(
+                    """
+                    DELETE FROM face_embeddings
+                    WHERE student_id = ? AND is_primary = 0 AND source IN ('review_approval', 'review_confirmed');
+                    """,
+                    (student_ref_id,)
+                )
+
+            # Audit log
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    session_id, action, target_type, target_id, previous_value, new_value, reason, performed_by
+                ) VALUES (?, 'MANUAL_UNASSIGN', 'NEEDS_REVIEW', ?, ?, 'status=PENDING', 'Misclick undo / rollback', ?);
+                """,
+                (session_id, str(review_id), f"roll_no={resolved_roll},status={prev_status}", performed_by)
+            )
+
+            # Compute updated counts
+            confirmed_present = conn.execute(
+                "SELECT COUNT(DISTINCT roll_no) as cnt FROM attendance WHERE session_id = ? AND status = 'PRESENT';",
+                (session_id,)
+            ).fetchone()["cnt"]
+            to_be_verified = conn.execute(
+                "SELECT COUNT(id) as cnt FROM needs_review WHERE session_id = ? AND (status = 'PENDING' OR status = 'UNRESOLVED');",
+                (session_id,)
+            ).fetchone()["cnt"]
+            total_enrolled = conn.execute("SELECT COUNT(*) as cnt FROM students;").fetchone()["cnt"]
+            derived_absent = max(0, total_enrolled - (confirmed_present + to_be_verified))
+
+            return {
+                "session_id": session_id,
+                "review_id": review_id,
+                "confirmed_present": confirmed_present,
+                "to_be_verified": to_be_verified,
+                "derived_absent": derived_absent,
+                "present": confirmed_present,
+                "review": to_be_verified,
+                "absent": derived_absent,
+            }
+    finally:
+        conn.close()
+
+
+def unmark_student_present(session_id: int, roll_no: str, performed_by: str = "admin", db_path: str = None) -> dict:
+    """
+    Rolls back manual attendance override for a student in a session:
+    1. Looks up student_ref_id.
+    2. Deletes the attendance row for this session.
+    3. Records 'MANUAL_UNMARK_PRESENT' in audit_log.
+    4. Returns updated session counts.
+    """
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            st = conn.execute("SELECT student_ref_id, roll_no, name FROM students WHERE roll_no = ?;", (roll_no,)).fetchone()
+            if not st:
+                raise ValueError(f"Student '{roll_no}' not found.")
+
+            student_ref_id = st["student_ref_id"]
+
+            prev_att = conn.execute(
+                "SELECT status, manual FROM attendance WHERE session_id = ? AND student_ref_id = ?;",
+                (session_id, student_ref_id)
+            ).fetchone()
+            prev_status = prev_att["status"] if prev_att else "PRESENT"
+
+            conn.execute(
+                "DELETE FROM attendance WHERE session_id = ? AND student_ref_id = ?;",
+                (session_id, student_ref_id)
+            )
+
+            conn.execute(
+                """
+                INSERT INTO audit_log (
+                    session_id, action, target_type, target_id, previous_value, new_value, reason, performed_by
+                ) VALUES (?, 'MANUAL_UNMARK_PRESENT', 'STUDENT', ?, ?, 'status=UNRECORDED', 'Misclick undo / rollback', ?);
+                """,
+                (session_id, roll_no, f"status={prev_status}", performed_by)
+            )
+
+            confirmed_present = conn.execute(
+                "SELECT COUNT(DISTINCT roll_no) as cnt FROM attendance WHERE session_id = ? AND status = 'PRESENT';",
+                (session_id,)
+            ).fetchone()["cnt"]
+            to_be_verified = conn.execute(
+                "SELECT COUNT(id) as cnt FROM needs_review WHERE session_id = ? AND (status = 'PENDING' OR status = 'UNRESOLVED');",
+                (session_id,)
+            ).fetchone()["cnt"]
+            total_enrolled = conn.execute("SELECT COUNT(*) as cnt FROM students;").fetchone()["cnt"]
+            derived_absent = max(0, total_enrolled - (confirmed_present + to_be_verified))
+
+            return {
+                "session_id": session_id,
+                "roll_no": roll_no,
+                "name": st["name"],
+                "confirmed_present": confirmed_present,
+                "to_be_verified": to_be_verified,
+                "derived_absent": derived_absent,
+                "present": confirmed_present,
+                "review": to_be_verified,
+                "absent": derived_absent,
+            }
+    finally:
+        conn.close()
+
+
+def stream_session_export_csv(session_id: int, db_path: str = None):
+    """
+    Generates CSV rows for session attendance export:
+    Columns: Roll Number,Student Name,Attendance Status,Verification Method,Confidence Score,Logged Timestamp
+    Sorted by Roll Number ascending.
+    """
+    import io
+    import csv
+
+    conn = get_connection(db_path)
+    try:
+        sess = conn.execute("SELECT course_id FROM sessions WHERE id = ?;", (session_id,)).fetchone()
+        course_id = sess["course_id"] if sess and "course_id" in sess.keys() else None
+
+        if course_id is not None:
+            st_query = """
+                SELECT s.student_ref_id, s.roll_no, s.name
+                FROM students s
+                JOIN course_enrollments ce ON s.student_ref_id = ce.student_id
+                WHERE ce.course_id = ?
+                ORDER BY s.roll_no ASC;
+            """
+            students = conn.execute(st_query, (course_id,)).fetchall()
+            if not students:
+                students = conn.execute("SELECT student_ref_id, roll_no, name FROM students ORDER BY roll_no ASC;").fetchall()
+        else:
+            students = conn.execute("SELECT student_ref_id, roll_no, name FROM students ORDER BY roll_no ASC;").fetchall()
+
+        att_rows = conn.execute(
+            "SELECT student_ref_id, roll_no, status, confidence, manual, timestamp FROM attendance WHERE session_id = ?;",
+            (session_id,)
+        ).fetchall()
+        att_map = {}
+        for a in att_rows:
+            key = a["student_ref_id"] if a["student_ref_id"] is not None else a["roll_no"]
+            att_map[key] = a
+            if a["roll_no"]:
+                att_map[a["roll_no"]] = a
+
+        resolved_reviews = set()
+        rev_rows = conn.execute(
+            "SELECT resolved_roll_no FROM needs_review WHERE session_id = ? AND status = 'RESOLVED' AND resolved_roll_no IS NOT NULL;",
+            (session_id,)
+        ).fetchall()
+        for rr in rev_rows:
+            if rr["resolved_roll_no"]:
+                resolved_reviews.add(rr["resolved_roll_no"].strip())
+
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(["Roll Number", "Student Name", "Attendance Status", "Verification Method", "Confidence Score", "Logged Timestamp"])
+        yield output.getvalue()
+        output.seek(0)
+        output.truncate(0)
+
+        for s in students:
+            s_ref = s["student_ref_id"]
+            s_roll = s["roll_no"].strip() if s["roll_no"] else ""
+            s_name = s["name"]
+
+            att = att_map.get(s_ref) or att_map.get(s_roll)
+            if att and att["status"] == "PRESENT":
+                status = "PRESENT"
+                conf = f"{att['confidence']:.4f}" if att["confidence"] is not None else "1.0000"
+                timestamp = str(att["timestamp"] or "")
+                if att["manual"]:
+                    if s_roll in resolved_reviews:
+                        method = "MANUAL_REVIEW"
+                    else:
+                        method = "MANUAL_OVERRIDE"
+                else:
+                    method = "AUTO"
+            else:
+                status = "ABSENT"
+                method = "ABSENT"
+                conf = ""
+                timestamp = ""
+
+            writer.writerow([s_roll, s_name, status, method, conf, timestamp])
+            yield output.getvalue()
+            output.seek(0)
+            output.truncate(0)
+    finally:
+        conn.close()
+
 

@@ -48,7 +48,10 @@ class RecognitionEngine:
         self.models = get_models(config_path)
 
         # In-memory gallery attributes
+        self.gallery_matrix = np.empty((0, 512), dtype=np.float32)
         self.gallery_tensor = np.empty((0, 1, 512), dtype=np.float32)
+        self.template_labels = []
+        self.student_meta = {}
         self.roll_numbers = []
         self.names = []
         self.student_ref_ids = []
@@ -106,112 +109,116 @@ class RecognitionEngine:
 
     def reload_gallery(self, course_id: int = None):
         """
-        Loads enrolled student BLOBs from attendance.db into
-        in-memory (N, K_max, D) float32 array.
-        When course_id is specified, strictly restricts gallery to students enrolled in that cohort.
-        Supports variable templates per student (padded with zeros for vectorization) and dynamic dimensions.
+        Loads enrolled student templates into in-memory gallery_matrix and 1-to-1 template_labels.
+        Ensures strict deterministic order (ORDER BY fe.id ASC) and strictly prohibits fixed strides.
         """
         self.course_id = course_id
-        active_model = self.models.recognizer.model_name
-        D = self.models.recognizer.embedding_dim
+        active_model = getattr(self.models.recognizer, "model_name", "arcface")
+        D = getattr(self.models.recognizer, "embedding_dim", 512)
 
-        if course_id is not None:
-            students = db.get_students_for_course(course_id, db_path=self.db_path, model_name=active_model)
-            if len(students) == 0:
-                students = db.get_students_for_course(course_id, db_path=self.db_path, model_name=None)
-        else:
-            students = db.get_all_students(self.db_path, model_name=active_model)
-            if len(students) == 0:
-                students = db.get_all_students(self.db_path, model_name=None)
-
-        self.num_students = len(students)
-
-        if self.num_students == 0:
-            self.gallery_tensor = np.empty((0, 1, D), dtype=np.float32)
-            self.roll_numbers = []
-            self.names = []
-            self.student_ref_ids = []
-            return
-
-        D = students[0]["embeddings"].shape[-1]
-
-        tensors = []
-        self.roll_numbers = []
-        self.names = []
-        self.student_ref_ids = []
-
-        # Find maximum template count across enrolled students
-        k_max = 1
-        for s in students:
-            emb = s["embeddings"]
-            emb_arr = np.asarray(emb, dtype=np.float32)
-            if emb_arr.ndim == 1:
-                emb_arr = emb_arr.reshape(1, -1)
-            k_max = max(k_max, emb_arr.shape[0])
-
-        for s in students:
-            emb = s["embeddings"]
-            emb_arr = np.asarray(emb, dtype=np.float32)
-            if emb_arr.ndim == 1:
-                emb_arr = emb_arr.reshape(1, -1)
-
-            # Ensure unit normalized along axis 1
-            norms = np.linalg.norm(emb_arr, axis=1, keepdims=True)
-            norms = np.where(norms < 1e-6, 1.0, norms)
-            normed_emb = emb_arr / norms
-
-            # Pad to (k_max, D) with zeros if student has fewer than k_max templates
-            k_i = normed_emb.shape[0]
-            if k_i < k_max:
-                padded = np.zeros((k_max, D), dtype=np.float32)
-                padded[:k_i] = normed_emb
-                tensors.append(padded)
+        conn = db.get_connection(self.db_path)
+        try:
+            if course_id is not None:
+                # When course_id is specified, strictly restrict to cohort
+                query = """
+                    SELECT fe.id, fe.student_id, fe.embedding, s.roll_no, s.name
+                    FROM face_embeddings fe
+                    JOIN students s ON fe.student_id = s.student_ref_id
+                    JOIN course_enrollments ce ON s.student_ref_id = ce.student_id
+                    WHERE ce.course_id = ? AND fe.is_primary = 1
+                    ORDER BY fe.id ASC;
+                """
+                rows = conn.execute(query, (course_id,)).fetchall()
+                if len(rows) == 0:
+                    query = """
+                        SELECT fe.id, fe.student_id, fe.embedding, s.roll_no, s.name
+                        FROM face_embeddings fe
+                        JOIN students s ON fe.student_id = s.student_ref_id
+                        WHERE fe.is_primary = 1
+                        ORDER BY fe.id ASC;
+                    """
+                    rows = conn.execute(query).fetchall()
             else:
-                tensors.append(normed_emb)
+                query = """
+                    SELECT fe.id, fe.student_id, fe.embedding, s.roll_no, s.name
+                    FROM face_embeddings fe
+                    JOIN students s ON fe.student_id = s.student_ref_id
+                    WHERE fe.is_primary = 1
+                    ORDER BY fe.id ASC;
+                """
+                rows = conn.execute(query).fetchall()
+        finally:
+            conn.close()
 
-            self.roll_numbers.append(s["roll_no"])
-            self.names.append(s["name"])
-            self.student_ref_ids.append(s["student_ref_id"])
+        template_list = []
+        self.template_labels = []
+        self.student_meta = {}
+        unique_student_ids = []
 
-        # Stack into (N, K_max, D) tensor
-        self.gallery_tensor = np.stack(tensors, axis=0).astype(np.float32)
+        for row in rows:
+            sid = row["student_id"]
+            if sid not in self.student_meta:
+                self.student_meta[sid] = {
+                    "roll_no": row["roll_no"],
+                    "name": row["name"],
+                    "student_ref_id": sid,
+                }
+                unique_student_ids.append(sid)
+
+            raw_emb = np.frombuffer(row["embedding"], dtype=np.float32)
+            dim = D if (len(raw_emb) % D == 0) else (512 if len(raw_emb) % 512 == 0 else 128)
+            emb_matrix = raw_emb.reshape(-1, dim)
+
+            for vec in emb_matrix:
+                norm = np.linalg.norm(vec)
+                normed = (vec / norm) if norm > 1e-6 else vec
+                template_list.append(normed.astype(np.float32))
+                self.template_labels.append(sid)
+
+        self.num_students = len(unique_student_ids)
+        self.roll_numbers = [self.student_meta[sid]["roll_no"] for sid in unique_student_ids]
+        self.names = [self.student_meta[sid]["name"] for sid in unique_student_ids]
+        self.student_ref_ids = [sid for sid in unique_student_ids]
+
+        if len(template_list) > 0:
+            self.gallery_matrix = np.vstack(template_list).astype(np.float32)
+            self.gallery_tensor = self.gallery_matrix.reshape(len(template_list), 1, -1)
+        else:
+            self.gallery_matrix = np.empty((0, D), dtype=np.float32)
+            self.gallery_tensor = np.empty((0, 1, D), dtype=np.float32)
 
         # Load negative evidence (human-rejected face embeddings)
         rejected_records = db.get_all_rejected_embeddings(self.db_path)
         valid_rejected = []
+        target_dim = self.gallery_matrix.shape[1] if (hasattr(self, "gallery_matrix") and self.gallery_matrix.size > 0) else D
         if rejected_records:
             for r in rejected_records:
                 r_emb = np.asarray(r["embedding"], dtype=np.float32).flatten()
-                if r_emb.shape[0] == D:
+                r_norm = np.linalg.norm(r_emb)
+                if r_norm > 1e-6:
+                    r_emb = r_emb / r_norm
+                if r_emb.shape[0] == target_dim:
                     valid_rejected.append(r_emb)
         if valid_rejected:
             self.rejected_tensor = np.stack(valid_rejected, axis=0).astype(np.float32)
         else:
-            self.rejected_tensor = np.empty((0, D), dtype=np.float32)
+            self.rejected_tensor = np.empty((0, target_dim), dtype=np.float32)
 
         cohort_str = f"cohort course_id={course_id}" if course_id is not None else "global gallery"
         print(
-            f"[✓] Loaded {cohort_str} into memory: shape={self.gallery_tensor.shape}, "
-            f"dtype={self.gallery_tensor.dtype} ({self.num_students} enrolled students, {len(self.rejected_tensor)} rejected embeddings)"
+            f"[✓] Loaded {cohort_str} into memory: shape={self.gallery_matrix.shape}, "
+            f"dtype={self.gallery_matrix.dtype} ({self.num_students} enrolled students, {len(self.rejected_tensor)} rejected embeddings)"
         )
 
     def match_vectorized(self, query_embedding: np.ndarray) -> dict:
         """
-        Matches a single D-dimensional query embedding against the entire in-memory gallery.
-        
-        Execution:
-          1. Single BLAS matrix multiplication computes all N x K_max similarities at once.
-          2. Max per student produces (N,) scores.
-          3. Margin = best score minus second-best DISTINCT student's score.
-          4. Negative Evidence: Evaluates similarity to human-rejected faces in rejected_embeddings.
-          
-        Constraint: ZERO Python loops over students or templates.
-        
-        Returns:
-            dict with match decision, roll_no, name, confidence, margin, winning template,
-            runner-up details, and negative evidence flags.
+        Matches a single D-dimensional query embedding against the gallery matrix.
+        Scoring via dot product raw_scores = np.dot(gallery_matrix, query_vector),
+        aggregating similarity per student dynamically.
         """
-        if self.num_students == 0:
+        has_matrix = hasattr(self, "gallery_matrix") and self.gallery_matrix is not None and len(self.gallery_matrix) > 0
+        has_tensor = hasattr(self, "gallery_tensor") and self.gallery_tensor is not None and self.gallery_tensor.size > 0
+        if self.num_students == 0 or (not has_matrix and not has_tensor):
             return {
                 "match": False,
                 "reason": "Gallery is empty (0 enrolled students)",
@@ -227,68 +234,90 @@ class RecognitionEngine:
                 "second_best_score": 0.0,
                 "negative_match": False,
                 "max_rejected_score": 0.0,
+                "threshold": float(self.threshold),
+                "margin_threshold": float(self.margin_threshold),
+                "all_student_scores": {},
             }
 
-        # Ensure normalized 1D float32 array
+        # Ensure query vector is strictly L2-normalized
         q = np.asarray(query_embedding, dtype=np.float32).flatten()
         q_norm = np.linalg.norm(q)
         if q_norm > 1e-6:
             q = q / q_norm
 
-        N = self.num_students
-        K_max = self.gallery_tensor.shape[1]
-        D = self.gallery_tensor.shape[2]
+        # Handle fallback if gallery_matrix was not set (e.g. test manual gallery_tensor injection)
+        if not hasattr(self, "gallery_matrix") or len(self.gallery_matrix) == 0 or len(self.template_labels) == 0:
+            if hasattr(self, "gallery_tensor") and self.gallery_tensor.size > 0:
+                N = self.num_students
+                K_max = self.gallery_tensor.shape[1]
+                D = self.gallery_tensor.shape[2]
+                flat_gallery = self.gallery_tensor.reshape(N * K_max, D)
+                norms = np.linalg.norm(flat_gallery, axis=1, keepdims=True)
+                norms = np.where(norms < 1e-6, 1.0, norms)
+                self.gallery_matrix = (flat_gallery / norms).astype(np.float32)
+                self.template_labels = []
+                for s_idx in range(N):
+                    sid = self.student_ref_ids[s_idx] if s_idx < len(self.student_ref_ids) else s_idx
+                    for _ in range(K_max):
+                        self.template_labels.append(sid)
+                if not hasattr(self, "student_meta") or not self.student_meta:
+                    self.student_meta = {}
+                    for s_idx in range(N):
+                        sid = self.student_ref_ids[s_idx] if s_idx < len(self.student_ref_ids) else s_idx
+                        self.student_meta[sid] = {
+                            "roll_no": self.roll_numbers[s_idx] if s_idx < len(self.roll_numbers) else str(sid),
+                            "name": self.names[s_idx] if s_idx < len(self.names) else str(sid),
+                            "student_ref_id": sid,
+                        }
 
-        # Step 1: All N x K_max cosine similarities in ONE vectorized operation
-        flat_gallery = self.gallery_tensor.reshape(N * K_max, D)
-        all_sims_flat = flat_gallery @ q  # BLAS GEMV: shape (N*K_max,)
-        sims_matrix = all_sims_flat.reshape(N, K_max)  # shape (N, K_max)
+        # Dot product / GEMV matching
+        raw_scores = np.dot(self.gallery_matrix, q)
 
-        # Step 2: Max per student gives (N,) scores and winning template indices
-        student_scores = np.max(sims_matrix, axis=1)  # shape (N,)
-        winning_template_indices = np.argmax(sims_matrix, axis=1)  # shape (N,)
+        # Aggregate similarity per student dynamically
+        student_scores = {}
+        for label, score in zip(self.template_labels, raw_scores):
+            if label not in student_scores or score > student_scores[label]:
+                student_scores[label] = float(score)
 
-        # Step 3: Margin = best score minus second-best DISTINCT student's score
-        if N >= 2:
-            top2_indices = np.argpartition(student_scores, -2)[-2:]
-            top2_sorted = top2_indices[np.argsort(-student_scores[top2_indices])]
-            best_idx = int(top2_sorted[0])
-            runner_up_idx = int(top2_sorted[1])
+        winning_template_idx = int(np.argmax(raw_scores)) if len(raw_scores) > 0 else -1
 
-            best_score = float(student_scores[best_idx])
-            runner_up_score = float(student_scores[runner_up_idx])
+        # Margin calculation across distinct students
+        if len(student_scores) >= 2:
+            sorted_students = sorted(student_scores.items(), key=lambda kv: kv[1], reverse=True)
+            best_label, best_score = sorted_students[0]
+            runner_up_label, runner_up_score = sorted_students[1]
             margin = float(best_score - runner_up_score)
-            winning_template = int(winning_template_indices[best_idx])
 
-            best_roll_no = self.roll_numbers[best_idx]
-            best_name = self.names[best_idx]
-            best_ref_id = self.student_ref_ids[best_idx]
-            runner_up_roll_no = self.roll_numbers[runner_up_idx]
+            best_meta = self.student_meta.get(best_label, {})
+            best_roll_no = best_meta.get("roll_no", str(best_label))
+            best_name = best_meta.get("name", str(best_label))
+            best_ref_id = best_label
+
+            runner_up_meta = self.student_meta.get(runner_up_label, {})
+            runner_up_roll_no = runner_up_meta.get("roll_no", str(runner_up_label))
         else:
-            best_idx = 0
-            best_score = float(student_scores[0])
+            best_label, best_score = next(iter(student_scores.items()))
+            runner_up_label = None
             runner_up_score = 0.0
             margin = float(best_score)
-            winning_template = int(winning_template_indices[0])
 
-            best_roll_no = self.roll_numbers[0]
-            best_name = self.names[0]
-            best_ref_id = self.student_ref_ids[0]
+            best_meta = self.student_meta.get(best_label, {})
+            best_roll_no = best_meta.get("roll_no", str(best_label))
+            best_name = best_meta.get("name", str(best_label))
+            best_ref_id = best_label
             runner_up_roll_no = None
 
-        # Step 3.5: Negative Evidence Check (against human-rejected faces)
+        # Negative Evidence Check
         negative_match = False
         max_rejected_score = 0.0
-        if hasattr(self, "rejected_tensor") and len(self.rejected_tensor) > 0 and self.rejected_tensor.shape[1] == D:
-            rej_sims = self.rejected_tensor @ q
+        if hasattr(self, "rejected_tensor") and len(self.rejected_tensor) > 0:
+            rej_sims = np.dot(self.rejected_tensor, q)
             max_rejected_score = float(np.max(rej_sims))
             if max_rejected_score >= self.threshold:
                 negative_match = True
-            # If query is closer to a rejected face than best student or above noise floor and competitive:
             if max_rejected_score >= best_score or (max_rejected_score >= self.noise_floor and max_rejected_score >= best_score - 0.05):
                 negative_match = True
 
-        # Match Decision Rule: score >= threshold AND margin >= margin_threshold AND NOT negative_match
         is_match = (best_score >= self.threshold) and (margin >= self.margin_threshold) and (not negative_match)
 
         return {
@@ -300,7 +329,7 @@ class RecognitionEngine:
             "candidate_name": best_name,
             "confidence": best_score,
             "margin": margin,
-            "winning_template_idx": winning_template,
+            "winning_template_idx": winning_template_idx,
             "second_best_roll_no": runner_up_roll_no,
             "second_best_score": runner_up_score,
             "negative_match": bool(negative_match),

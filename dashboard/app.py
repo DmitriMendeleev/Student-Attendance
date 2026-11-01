@@ -141,13 +141,21 @@ def csrf_protect():
         # Allow testing bypass unless CSRF is explicitly enforced in tests
         if app.config.get("TESTING") and not app.config.get("ENFORCE_CSRF", False):
             return
+        json_data = request.get_json(silent=True) or {}
         submitted = (
             request.form.get("csrf_token")
             or request.headers.get("X-CSRFToken")
             or request.headers.get("X-CSRF-Token")
+            or (json_data.get("csrf_token") if isinstance(json_data, dict) else None)
         )
         expected = session.get("csrf_token")
         if not expected or not submitted or not hmac.compare_digest(submitted, expected):
+            if (
+                request.is_json
+                or request.headers.get("X-Requested-With") == "XMLHttpRequest"
+                or "application/json" in request.headers.get("Accept", "")
+            ):
+                return jsonify({"success": False, "error": "CSRF validation failed: token missing or invalid."}), 403
             abort(403, description="CSRF validation failed: token missing or invalid.")
 
 
@@ -692,6 +700,38 @@ tr:hover td { background: rgba(51, 65, 85, 0.3); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Zero-Candidate Card Grid & Biometric Previews */
+.zero-candidate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 0.85rem;
+  margin-top: 1rem;
+}
+.zero-candidate-card {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  transition: all 0.2s ease;
+}
+.zero-candidate-card:hover {
+  border-color: var(--danger);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(239, 68, 68, 0.15);
+}
+.zero-candidate-thumb {
+  width: 52px;
+  height: 52px;
+  border-radius: 0.375rem;
+  object-fit: cover;
+  border: 2px solid rgba(239, 68, 68, 0.4);
+  background: #1e293b;
+  flex-shrink: 0;
+}
 """
 
 
@@ -896,7 +936,7 @@ SESSION_SHEET_HTML = """
         <a href="/session/{{ session.id }}/review" style="color: var(--warning);">Needs Review ({{ unresolved_count }})</a>
       {% endif %}
       <a href="/enroll">Enroll Student</a>
-      <a href="/session/{{ session.id }}/export-csv">Export CSV</a>
+      <a href="/session/{{ session.id }}/export">Export CSV</a>
       <a href="/logout">Logout</a>
     </div>
   </header>
@@ -934,40 +974,138 @@ SESSION_SHEET_HTML = """
         {% if unresolved_count > 0 %}
           <a href="/session/{{ session.id }}/review" class="btn btn-warning" id="review-link-btn">Review Flagged Faces ({{ unresolved_count }})</a>
         {% endif %}
-        <a href="/session/{{ session.id }}/export-csv" class="btn btn-secondary" id="export-csv-btn">Download CSV</a>
+        <a href="/session/{{ session.id }}/export" class="btn btn-secondary" id="export-csv-btn">Export CSV</a>
       </div>
     </div>
 
-    <!-- KPI Summary Grid -->
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label">Enrolled Total</div>
-        <div class="kpi-num" style="color: var(--primary);" id="kpi-enrolled">{{ kpi.enrolled }}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Present</div>
-        <div class="kpi-num" style="color: var(--success);" id="kpi-present">{{ kpi.present }}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Needs Review</div>
-        <div class="kpi-num" style="color: var(--warning);" id="kpi-review">{{ unresolved_count }}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Derived Absent</div>
-        <div class="kpi-num" style="color: var(--danger);" id="kpi-absent">{{ kpi.absent }}</div>
-      </div>
-    </div>
-
-    <!-- Zero-Candidate Enrolled Students -->
-    {% if zero_candidates %}
-    <div class="card" style="border-left: 4px solid var(--danger);">
-      <h3 style="font-size: 1rem; font-weight: 700; color: #fca5a5; margin-bottom: 0.5rem;">Zero-Candidate Enrolled Students (Never Appeared in Photo Candidates)</h3>
-      <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 0.75rem;">These enrolled students were absent from all photos or undetected by face detection:</p>
-      <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
-        {% for z in zero_candidates %}
-          <span style="background: rgba(239,68,68,0.15); border: 1px solid var(--danger); padding: 0.25rem 0.65rem; border-radius: 0.25rem; font-size: 0.8rem;">
-            <strong>{{ z.roll_no }}</strong>: {{ z.name }}
+    <!-- Live Attendance Summary Banner -->
+    <div class="banner-summary" id="live-attendance-banner" style="background: rgba(30, 41, 59, 0.7); border: 1px solid var(--border); padding: 0.85rem 1.25rem; border-radius: 0.5rem; margin-bottom: 1.5rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem;">
+      <div style="display: flex; align-items: center; gap: 0.75rem;">
+        <span style="font-size: 1.25rem;">📊</span>
+        <div>
+          <strong style="color: var(--text);">Live Attendance Summary:</strong>
+          <span style="color: var(--text-muted); margin-left: 0.5rem;">
+            <span style="color: var(--success); font-weight: 700;">{{ kpi.confirmed_present }} Confirmed Present</span> &bull; 
+            <span style="color: var(--warning); font-weight: 700;">{{ kpi.to_be_verified }} To Be Verified</span> &bull; 
+            <span style="color: var(--danger); font-weight: 700;">{{ kpi.derived_absent }} Derived Absent</span>
           </span>
+        </div>
+      </div>
+      <div style="font-size: 0.85rem; color: var(--text-muted);">
+        Total Enrolled Cohort: <strong style="color: var(--text);">{{ kpi.enrolled }} Students</strong>
+      </div>
+    </div>
+
+    <!-- KPI Summary Grid: Three Metric Cards -->
+    <div class="kpi-grid" style="grid-template-columns: repeat(3, 1fr); margin-bottom: 1.5rem;">
+      <div class="kpi-card" style="border-top: 3px solid var(--success);">
+        <div class="kpi-label">Confirmed Present</div>
+        <div class="kpi-num" style="color: var(--success);" id="kpi-present">{{ kpi.confirmed_present }}</div>
+        <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Confirmed by Face Recognition</div>
+      </div>
+      <div class="kpi-card" style="border-top: 3px solid var(--warning);">
+        <div class="kpi-label">To Be Verified</div>
+        <div class="kpi-num" style="color: var(--warning);" id="kpi-review">{{ kpi.to_be_verified }}</div>
+        <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Flagged in Needs Review Queue</div>
+      </div>
+      <div class="kpi-card" style="border-top: 3px solid var(--danger);">
+        <div class="kpi-label">Derived Absent</div>
+        <div class="kpi-num" style="color: var(--danger);" id="kpi-absent">{{ kpi.derived_absent }}</div>
+        <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">Total Enrolled Cohort: {{ kpi.enrolled }}</div>
+      </div>
+    </div>
+    <div style="display: none;" id="kpi-enrolled">{{ kpi.enrolled }}</div>
+
+    <!-- Zero-Candidate Enrolled Students (Never Appeared in Photo Candidates) -->
+    {% if zero_candidates %}
+    <div class="card" style="border-left: 4px solid var(--danger); margin-bottom: 1.5rem;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.5rem;">
+        <div>
+          <h3 style="font-size: 1.05rem; font-weight: 700; color: #fca5a5; margin-bottom: 0.25rem; display: flex; align-items: center; gap: 0.5rem;">
+            <span>🚫</span> Zero-Candidate Enrolled Students (Never Appeared in Photo Candidates)
+          </h3>
+          <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 0;">
+            These {{ zero_candidates|length }} enrolled student(s) never appeared in any candidate matches or review items for this session:
+          </p>
+        </div>
+        <span class="badge badge-absent" style="padding: 0.3rem 0.65rem; font-size: 0.78rem;">
+          {{ zero_candidates|length }} Absent
+        </span>
+      </div>
+
+      <div class="zero-candidate-grid">
+        {% for z in zero_candidates %}
+        <div class="zero-candidate-card" id="zero-cand-{{ z.roll_no }}">
+          <img src="/student/{{ z.roll_no }}/thumbnail" 
+               alt="{{ z.name }}" 
+               class="zero-candidate-thumb"
+               loading="lazy">
+          <div style="overflow: hidden; flex: 1;">
+            <div style="font-weight: 700; font-size: 0.9rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="{{ z.name }}">
+              {{ z.name }}
+            </div>
+            <div style="font-size: 0.8rem; color: var(--text-muted); font-family: monospace; margin-top: 0.15rem;">
+              Roll: {{ z.roll_no }}
+            </div>
+            <div style="margin-top: 0.35rem; display: flex; align-items: center; justify-content: space-between; gap: 0.35rem;">
+              <span class="badge badge-absent" style="font-size: 0.68rem; padding: 0.1rem 0.45rem;" id="badge-absent-{{ z.roll_no }}">
+                ABSENT
+              </span>
+              <button type="button" class="btn btn-success btn-sm btn-mark-present" 
+                      style="font-size: 0.72rem; padding: 0.2rem 0.5rem;" 
+                      id="btn-mark-present-{{ z.roll_no }}"
+                      onclick="markZeroCandidatePresent('{{ z.roll_no }}', '{{ session.id }}')">
+                Mark Present
+              </button>
+            </div>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- Manually Approved Faces Section (Session View) -->
+    {% if approved_reviews %}
+    <div class="card" style="border-left: 4px solid var(--success); margin-bottom: 1.5rem;" id="approved-faces-section">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.5rem;">
+        <div>
+          <h3 style="font-size: 1.05rem; font-weight: 700; color: #86efac; margin-bottom: 0.25rem; display: flex; align-items: center; gap: 0.5rem;">
+            <span>✓</span> Manually Approved Faces ({{ approved_reviews|length }})
+          </h3>
+          <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 0;">
+            Flagged faces that were human-verified and assigned to enrolled students:
+          </p>
+        </div>
+        <span class="badge badge-present" style="padding: 0.3rem 0.65rem; font-size: 0.78rem;">
+          {{ approved_reviews|length }} Approved
+        </span>
+      </div>
+
+      <div class="zero-candidate-grid" id="approved-reviews-grid">
+        {% for item in approved_reviews %}
+        <div class="zero-candidate-card" id="approved-rev-{{ item.id }}" style="border-left: 3px solid var(--success);">
+          <img src="/review/{{ item.id }}/chip" 
+               alt="{{ item.resolved_name or item.resolved_roll_no }}" 
+               class="zero-candidate-thumb"
+               loading="lazy">
+          <div style="overflow: hidden; flex: 1;">
+            <div style="font-weight: 700; font-size: 0.9rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="{{ item.resolved_name }}">
+              {{ item.resolved_name or item.resolved_roll_no }}
+            </div>
+            <div style="font-size: 0.8rem; color: var(--text-muted); font-family: monospace; margin-top: 0.15rem;">
+              Roll: <strong>{{ item.resolved_roll_no }}</strong>
+            </div>
+            <div style="margin-top: 0.35rem; display: flex; align-items: center; justify-content: space-between;">
+              <span class="badge badge-present" style="font-size: 0.68rem; padding: 0.1rem 0.45rem;">
+                ✓ Approved
+              </span>
+              <button type="button" class="btn btn-secondary btn-sm" style="font-size: 0.68rem; padding: 0.12rem 0.45rem;" onclick="undoApprovedFace('{{ item.id }}', '{{ session.id }}')">
+                ↩ Undo
+              </button>
+            </div>
+          </div>
+        </div>
         {% endfor %}
       </div>
     </div>
@@ -1011,6 +1149,11 @@ SESSION_SHEET_HTML = """
               <button type="button" class="btn btn-secondary btn-sm" onclick="openEditModal('{{ r.roll_no }}', '{{ r.name }}', '{{ r.status }}')">
                 Edit
               </button>
+              {% if r.manual and r.status == 'PRESENT' %}
+              <button type="button" class="btn btn-danger btn-sm" style="font-size: 0.72rem; padding: 0.2rem 0.45rem; margin-left: 0.35rem;" id="btn-unmark-{{ r.roll_no }}" onclick="unmarkStudentPresent('{{ r.roll_no }}', '{{ session.id }}')">
+                Undo
+              </button>
+              {% endif %}
             </td>
           </tr>
           {% endfor %}
@@ -1038,8 +1181,8 @@ SESSION_SHEET_HTML = """
           </select>
         </div>
         <div class="form-group">
-          <label class="form-label" for="modal-reason">Reason for Manual Change (Mandatory for Audit Log)</label>
-          <input type="text" id="modal-reason" name="reason" class="form-control" placeholder="e.g. Student arrived late with doctor's note" required>
+          <label class="form-label" for="modal-reason">Reason for Manual Change (Optional)</label>
+          <input type="text" id="modal-reason" name="reason" class="form-control" placeholder="Optional remark (e.g. Student arrived late with doctor note)">
         </div>
         <div style="display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1.25rem;">
           <button type="button" class="btn btn-secondary" onclick="closeEditModal()">Cancel</button>
@@ -1059,6 +1202,200 @@ SESSION_SHEET_HTML = """
     }
     function closeEditModal() {
       document.getElementById('edit-modal').classList.remove('active');
+    }
+
+    function markZeroCandidatePresent(rollNo, sessionId) {
+      const btn = document.getElementById('btn-mark-present-' + rollNo);
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Marking...';
+      }
+
+      fetch('/session/' + sessionId + '/student/' + rollNo + '/mark_present', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({
+          csrf_token: '{{ csrf_token() }}'
+        })
+      })
+      .then(res => res.json())
+      .then(data => {
+        if (data.status === 'success') {
+          const card = document.getElementById('zero-cand-' + rollNo);
+          if (card) {
+            card.style.transition = 'all 0.3s ease';
+            card.style.opacity = '0';
+            card.style.transform = 'scale(0.9)';
+            setTimeout(() => {
+              card.remove();
+              const grid = document.querySelector('.zero-candidate-grid');
+              if (grid && grid.children.length === 0) {
+                const container = grid.closest('.card');
+                if (container) container.remove();
+              }
+            }, 300);
+          }
+          const kpiPres = document.getElementById('kpi-present');
+          if (kpiPres && data.confirmed_present !== undefined) kpiPres.textContent = data.confirmed_present;
+          const kpiAbs = document.getElementById('kpi-absent');
+          if (kpiAbs && data.derived_absent !== undefined) kpiAbs.textContent = data.derived_absent;
+          const kpiRev = document.getElementById('kpi-review');
+          if (kpiRev && data.to_be_verified !== undefined) kpiRev.textContent = data.to_be_verified;
+
+          const tbody = document.querySelector('#attendance-table tbody');
+          if (tbody) {
+            let existingRow = document.getElementById('att-row-' + rollNo);
+            if (!existingRow) {
+              const tr = document.createElement('tr');
+              tr.id = 'att-row-' + rollNo;
+              tr.innerHTML = `
+                <td><strong>${rollNo}</strong></td>
+                <td>${data.name || ''}</td>
+                <td><span class="badge badge-present">PRESENT</span></td>
+                <td><span class="badge badge-manual">MANUAL (STICKY)</span></td>
+                <td><code>1.0000</code></td>
+                <td style="font-size: 0.8rem; color: var(--text-muted);">Just now</td>
+                <td><span style="font-size: 0.75rem; color: var(--success);">✓ Marked</span></td>
+              `;
+              tbody.prepend(tr);
+            } else {
+              existingRow.querySelector('td:nth-child(3)').innerHTML = '<span class="badge badge-present">PRESENT</span>';
+              existingRow.querySelector('td:nth-child(4)').innerHTML = '<span class="badge badge-manual">MANUAL (STICKY)</span>';
+            }
+          }
+        } else {
+          alert('Error marking present: ' + (data.error || 'Server error'));
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Mark Present';
+          }
+        }
+      })
+      .catch(err => {
+        console.error(err);
+        alert('Request failed: ' + err);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Mark Present';
+        }
+      });
+    }
+
+    function unmarkStudentPresent(rollNo, sessionId) {
+      const btn = document.getElementById('btn-unmark-' + rollNo);
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Undoing...';
+      }
+
+      fetch('/session/' + sessionId + '/student/' + rollNo + '/unmark_present', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({
+          csrf_token: '{{ csrf_token() }}'
+        })
+      })
+      .then(res => res.json())
+      .then(data => {
+        if (data.success || data.status === 'success') {
+          const row = document.getElementById('att-row-' + rollNo);
+          if (row) {
+            row.querySelector('td:nth-child(3)').innerHTML = '<span class="badge badge-absent">ABSENT</span>';
+            row.querySelector('td:nth-child(4)').innerHTML = '<span style="color: var(--text-muted); font-size: 0.75rem;">ABSENT</span>';
+            const actCell = row.querySelector('td:nth-child(7)');
+            if (actCell) {
+              const uBtn = document.getElementById('btn-unmark-' + rollNo);
+              if (uBtn) uBtn.remove();
+            }
+          }
+          const kpiPres = document.getElementById('kpi-present');
+          if (kpiPres && (data.present !== undefined || data.confirmed_present !== undefined)) {
+            kpiPres.textContent = data.present !== undefined ? data.present : data.confirmed_present;
+          }
+          const kpiAbs = document.getElementById('kpi-absent');
+          if (kpiAbs && (data.absent !== undefined || data.derived_absent !== undefined)) {
+            kpiAbs.textContent = data.absent !== undefined ? data.absent : data.derived_absent;
+          }
+          const kpiRev = document.getElementById('kpi-review');
+          if (kpiRev && (data.review !== undefined || data.to_be_verified !== undefined)) {
+            kpiRev.textContent = data.review !== undefined ? data.review : data.to_be_verified;
+          }
+        } else {
+          alert('Error rolling back attendance: ' + (data.error || 'Server error'));
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Undo';
+          }
+        }
+      })
+      .catch(err => {
+        console.error(err);
+        alert('Request failed: ' + err);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Undo';
+        }
+      });
+    }
+
+    function undoApprovedFace(reviewId, sessionId) {
+      const card = document.getElementById('approved-rev-' + reviewId);
+      if (card) card.style.opacity = '0.5';
+
+      fetch('/review/' + reviewId + '/unassign', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({
+          csrf_token: '{{ csrf_token() }}'
+        })
+      })
+      .then(res => res.json())
+      .then(data => {
+        if (data.success || data.status === 'success') {
+          if (card) {
+            card.style.transition = 'all 0.3s ease';
+            card.style.opacity = '0';
+            card.style.transform = 'scale(0.9)';
+            setTimeout(() => {
+              card.remove();
+              const grid = document.getElementById('approved-reviews-grid');
+              if (grid && grid.children.length === 0) {
+                const section = document.getElementById('approved-faces-section');
+                if (section) section.remove();
+              }
+            }, 300);
+          }
+          const kpiPres = document.getElementById('kpi-present');
+          if (kpiPres && (data.present !== undefined || data.confirmed_present !== undefined)) {
+            kpiPres.textContent = data.present !== undefined ? data.present : data.confirmed_present;
+          }
+          const kpiAbs = document.getElementById('kpi-absent');
+          if (kpiAbs && (data.absent !== undefined || data.derived_absent !== undefined)) {
+            kpiAbs.textContent = data.absent !== undefined ? data.absent : data.derived_absent;
+          }
+          const kpiRev = document.getElementById('kpi-review');
+          if (kpiRev && (data.review !== undefined || data.to_be_verified !== undefined)) {
+            kpiRev.textContent = data.review !== undefined ? data.review : data.to_be_verified;
+          }
+        } else {
+          alert('Error unassigning review face: ' + (data.error || 'Server error'));
+          if (card) card.style.opacity = '1';
+        }
+      })
+      .catch(err => {
+        console.error(err);
+        alert('Request failed: ' + err);
+        if (card) card.style.opacity = '1';
+      });
     }
   </script>
 </body>
@@ -1089,16 +1426,22 @@ def session_sheet(session_id: int):
         (session_id,)
     ).fetchall()
 
-    present_count = sum(1 for r in att_rows if r["status"] == "PRESENT")
-
-    # Unresolved needs_review items
-    unresolved_rows = conn.execute(
-        "SELECT id FROM needs_review WHERE session_id = ? AND status = 'UNRESOLVED';",
+    # Confirmed Present count
+    confirmed_present = conn.execute(
+        "SELECT COUNT(DISTINCT roll_no) as cnt FROM attendance WHERE session_id = ? AND status = 'PRESENT';",
         (session_id,)
-    ).fetchall()
-    unresolved_count = len(unresolved_rows)
+    ).fetchone()["cnt"]
 
-    # Candidates seen in needs_review
+    # To Be Verified count (needs_review with PENDING or UNRESOLVED status)
+    to_be_verified = conn.execute(
+        "SELECT COUNT(id) as cnt FROM needs_review WHERE session_id = ? AND (status = 'PENDING' OR status = 'UNRESOLVED');",
+        (session_id,)
+    ).fetchone()["cnt"]
+
+    # Derived Absent: Total Enrolled Cohort - (Present + To Be Verified)
+    derived_absent = max(0, enrolled_count - (confirmed_present + to_be_verified))
+
+    # Candidates seen in needs_review or attendance
     seen_candidates = set(r["roll_no"] for r in att_rows)
     review_candidates = conn.execute(
         "SELECT candidate_roll_no FROM needs_review WHERE session_id = ? AND candidate_roll_no IS NOT NULL;",
@@ -1110,14 +1453,26 @@ def session_sheet(session_id: int):
 
     zero_candidates = [s for s in enrolled_students if s["roll_no"] not in seen_candidates]
 
-    # Derived Absent: enrolled - present - in_review
-    derived_absent = max(0, enrolled_count - present_count - unresolved_count)
+    # Query resolved/approved needs_review faces
+    approved_reviews = conn.execute(
+        """
+        SELECT nr.id, nr.resolved_roll_no, nr.resolved_at, nr.reason, nr.confidence, s.name as resolved_name
+        FROM needs_review nr
+        LEFT JOIN students s ON nr.resolved_roll_no = s.roll_no
+        WHERE nr.session_id = ? AND nr.status = 'RESOLVED'
+        ORDER BY nr.resolved_at DESC, nr.id DESC;
+        """,
+        (session_id,)
+    ).fetchall()
 
     kpi = {
         "enrolled": enrolled_count,
-        "present": present_count,
-        "review": unresolved_count,
+        "present": confirmed_present,
+        "confirmed_present": confirmed_present,
+        "review": to_be_verified,
+        "to_be_verified": to_be_verified,
         "absent": derived_absent,
+        "derived_absent": derived_absent,
     }
 
     calib = get_active_calibration()
@@ -1128,8 +1483,9 @@ def session_sheet(session_id: int):
         session=sess_row,
         kpi=kpi,
         attendance=att_rows,
-        unresolved_count=unresolved_count,
+        unresolved_count=to_be_verified,
         zero_candidates=zero_candidates,
+        approved_reviews=approved_reviews,
         calib=calib,
     )
 
@@ -1164,7 +1520,7 @@ REVIEW_CONTACT_SHEET_HTML = """
       <div>
         <h1 style="font-size: 1.5rem; font-weight: 800;">Review Flagged Faces</h1>
         <p style="color: var(--text-muted); font-size: 0.9rem;">
-          Session: {{ session.session_name }} (ID #{{ session.id }}) | {{ items|length }} face(s) require human resolution
+          Session: {{ session.session_name }} (ID #{{ session.id }}) | <span id="pending-count">{{ items|length }}</span> face(s) require human resolution
         </p>
       </div>
       <a href="/session/{{ session.id }}" class="btn btn-secondary btn-sm">&larr; Back to Session Sheet</a>
@@ -1178,8 +1534,13 @@ REVIEW_CONTACT_SHEET_HTML = """
       {% endif %}
     {% endwith %}
 
+    <!-- Section 1: Pending Flagged Faces -->
+    <h2 style="font-size: 1.25rem; font-weight: 700; margin-bottom: 1rem; display: flex; align-items: center; gap: 0.5rem;">
+      <span>⚠️</span> Pending Review Queue
+    </h2>
+
     {% if items %}
-    <div class="review-grid">
+    <div class="review-grid" id="pending-grid">
       {% for item in items %}
       <div class="review-card" id="review-card-{{ item.id }}">
         <div class="review-header">
@@ -1194,7 +1555,7 @@ REVIEW_CONTACT_SHEET_HTML = """
 
         <div class="review-body">
           <div class="review-crop-container">
-            <img src="/crop/{{ item.id }}" class="review-crop" alt="Flagged Face Crop" id="crop-img-{{ item.id }}">
+            <img src="/review/{{ item.id }}/chip" class="review-crop" alt="Flagged Face Crop" id="crop-img-{{ item.id }}">
           </div>
 
           <div style="font-size: 0.85rem; line-height: 1.6;">
@@ -1214,61 +1575,368 @@ REVIEW_CONTACT_SHEET_HTML = """
         </div>
 
         <div class="review-actions">
-          <!-- Action 1: Assign to enrolled roll_no -->
-          <form method="POST" action="/session/{{ session.id }}/review/{{ item.id }}/assign" style="margin: 0;">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <div style="display: flex; gap: 0.35rem; margin-bottom: 0.35rem;">
-              <select name="roll_no" class="form-control" style="padding: 0.35rem; font-size: 0.8rem;" required id="select-roll-{{ item.id }}">
-                <option value="" disabled selected>Select Student...</option>
-                {% for s in students %}
-                  <option value="{{ s.roll_no }}" {% if s.roll_no == item.candidate_roll_no %}selected{% endif %}>
-                    {{ s.roll_no }} - {{ s.name }}
-                  </option>
-                {% endfor %}
-              </select>
-              <button type="submit" class="btn btn-success btn-sm" id="btn-assign-{{ item.id }}">Assign</button>
-            </div>
-            <input type="text" name="reason" class="form-control" placeholder="Typed reason (e.g. Verified clothing)" required style="padding: 0.35rem; font-size: 0.75rem;" id="reason-assign-{{ item.id }}">
-          </form>
+          <div style="display: flex; gap: 0.35rem;">
+            <select class="form-control" style="padding: 0.35rem; font-size: 0.8rem;" id="select-roll-{{ item.id }}">
+              <option value="" disabled selected>Select Student...</option>
+              {% for s in students %}
+                <option value="{{ s.roll_no }}" {% if s.roll_no == item.candidate_roll_no %}selected{% endif %}>
+                  {{ s.roll_no }} - {{ s.name }}
+                </option>
+              {% endfor %}
+            </select>
+            <button type="button" class="btn btn-success btn-sm" id="btn-assign-{{ item.id }}" onclick="submitReviewAction('{{ item.id }}', 'assign', '{{ session.id }}')">
+              Assign
+            </button>
+          </div>
 
-          <!-- Action 2 & 3: Reject / Defer -->
-          <div style="display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.25rem;">
-            <form method="POST" action="/session/{{ session.id }}/review/{{ item.id }}/reject" style="margin: 0;">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <div style="display: flex; gap: 0.35rem;">
-                <input type="text" name="reason" value="Visitor not enrolled in course" class="form-control" placeholder="Rejection reason" required style="padding: 0.35rem; font-size: 0.75rem;" id="reason-reject-{{ item.id }}">
-                <button type="submit" class="btn btn-danger btn-sm" id="btn-reject-{{ item.id }}">Reject</button>
-              </div>
-            </form>
-
-            <form method="POST" action="/session/{{ session.id }}/review/{{ item.id }}/defer" style="margin: 0;">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <button type="submit" class="btn btn-secondary btn-sm" style="width: 100%;" id="btn-defer-{{ item.id }}">
-                Defer (Keep Unresolved)
-              </button>
-            </form>
+          <div style="display: flex; gap: 0.35rem; margin-top: 0.25rem;">
+            <button type="button" class="btn btn-danger btn-sm" style="flex: 1;" id="btn-reject-{{ item.id }}" onclick="submitReviewAction('{{ item.id }}', 'reject', '{{ session.id }}')">
+              Reject
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" style="flex: 1;" id="btn-defer-{{ item.id }}" onclick="submitReviewAction('{{ item.id }}', 'defer', '{{ session.id }}')">
+              Defer
+            </button>
           </div>
         </div>
       </div>
       {% endfor %}
     </div>
     {% else %}
-    <div class="card" style="text-align: center; padding: 3rem;">
+    <div class="card" id="no-pending-box" style="text-align: center; padding: 2.5rem; margin-bottom: 2rem;">
       <h3 style="color: var(--success); margin-bottom: 0.5rem;">🎉 No Pending Reviews!</h3>
       <p style="color: var(--text-muted); font-size: 0.9rem;">All flagged faces for this session have been resolved or accepted.</p>
-      <a href="/session/{{ session.id }}" class="btn btn-primary" style="margin-top: 1rem;">View Session Sheet</a>
     </div>
     {% endif %}
+
+    <!-- Section 2: Manually Approved Faces -->
+    <div style="margin-top: 2.5rem;" id="approved-section">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 0.5rem;">
+        <div>
+          <h2 style="font-size: 1.25rem; font-weight: 700; color: #86efac; display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem;">
+            <span>✓</span> Manually Approved Faces (<span id="approved-count">{{ approved_items|length }}</span>)
+          </h2>
+          <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 0;">
+            Flagged faces that were human-verified and assigned to enrolled students:
+          </p>
+        </div>
+        <span class="badge badge-present" style="padding: 0.3rem 0.65rem; font-size: 0.78rem;">
+          Verified
+        </span>
+      </div>
+
+      <div class="review-grid" id="approved-grid">
+        {% for item in approved_items %}
+        <div class="review-card approved-card" id="approved-card-{{ item.id }}" style="border-top: 3px solid var(--success);">
+          <div class="review-header" style="background: rgba(16, 185, 129, 0.08);">
+            <div>
+              <span class="badge badge-present" style="background: rgba(16, 185, 129, 0.2); color: var(--success); border: 1px solid var(--success);">✓ Approved</span>
+              <span style="font-size: 0.8rem; color: var(--text-muted); margin-left: 0.35rem;">Review #{{ item.id }}</span>
+            </div>
+            <span style="font-size: 0.75rem; color: var(--text-muted);">{{ item.resolved_at or 'Resolved' }}</span>
+          </div>
+          <div class="review-body">
+            <div class="review-crop-container">
+              <img src="/review/{{ item.id }}/chip" class="review-crop" alt="Approved Face Chip">
+            </div>
+            <div style="font-size: 0.85rem; line-height: 1.6; margin-top: 0.5rem;">
+              <div style="font-weight: 700; font-size: 0.95rem; color: var(--text);">
+                {{ item.resolved_name or item.resolved_roll_no }}
+              </div>
+              <div style="font-size: 0.8rem; color: var(--text-muted); font-family: monospace;">
+                Roll: <strong>{{ item.resolved_roll_no }}</strong>
+              </div>
+              <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">
+                Reason: {{ item.reason or 'Manual assignment by instructor' }}
+              </div>
+            </div>
+          </div>
+          <div class="review-actions" style="margin-top: 0.5rem;">
+            <button type="button" class="btn btn-secondary btn-sm" style="width: 100%; font-size: 0.8rem;" id="btn-undo-{{ item.id }}" onclick="undoReviewAssign('{{ item.id }}', '{{ session.id }}')">
+              ↩ Undo Approval
+            </button>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      <div id="no-approved-msg" style="{% if approved_items %}display: none;{% endif %} text-align: center; padding: 2rem; color: var(--text-muted); border: 1px dashed var(--border); border-radius: 8px; margin-top: 0.5rem;">
+        No faces manually approved yet for this session.
+      </div>
+    </div>
   </main>
 
   <script>
-    function promptRejectReason(form) {
-      const reason = prompt("Enter rejection reason (e.g. Visitor not in course):", "Visitor / Impostor not enrolled in course");
-      if (reason && reason.trim()) {
-        form.querySelector('input[name="reason"]').value = reason.trim();
-        return true;
+    window.cardCache = window.cardCache || {};
+
+    async function submitReviewAction(reviewId, action, sessionId) {
+      const csrfToken = '{{ csrf_token() }}';
+      let rollNo = '';
+      let studentName = '';
+
+      if (action === 'assign') {
+        const select = document.getElementById('select-roll-' + reviewId);
+        if (!select || !select.value) {
+          if (select) {
+            select.style.borderColor = 'var(--danger)';
+            select.focus();
+          }
+          alert('Please select a student to assign this face.');
+          return;
+        }
+        rollNo = select.value;
+        const opt = select.options[select.selectedIndex];
+        studentName = opt ? (opt.text.split(' - ')[1] || opt.text) : rollNo;
       }
-      return false;
+
+      const card = document.getElementById('review-card-' + reviewId);
+      const assignBtn = document.getElementById('btn-assign-' + reviewId);
+      const rejectBtn = document.getElementById('btn-reject-' + reviewId);
+      const deferBtn = document.getElementById('btn-defer-' + reviewId);
+      if (assignBtn) assignBtn.disabled = true;
+      if (rejectBtn) rejectBtn.disabled = true;
+      if (deferBtn) deferBtn.disabled = true;
+      if (card) card.style.opacity = '0.6';
+
+      try {
+        const res = await fetch('/review/' + reviewId + '/resolve', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            'X-CSRFToken': csrfToken,
+            'X-CSRF-Token': csrfToken
+          },
+          body: JSON.stringify({
+            action: action,
+            roll_no: rollNo,
+            session_id: sessionId,
+            csrf_token: csrfToken
+          })
+        });
+
+        const contentType = res.headers.get("content-type") || "";
+        if (!contentType.includes("application/json")) {
+          const errorText = await res.text();
+          console.error("Non-JSON Server Response:", errorText);
+          alert(`Server error (${res.status}): Please check terminal logs.`);
+          if (card) card.style.opacity = "1";
+          if (assignBtn) assignBtn.disabled = false;
+          if (rejectBtn) rejectBtn.disabled = false;
+          if (deferBtn) deferBtn.disabled = false;
+          return;
+        }
+
+        const data = await res.json();
+        if (data.success || data.status === 'success') {
+          if (action === 'assign') {
+            const resolvedName = data.student_name || studentName || rollNo;
+            const approvedGrid = document.getElementById('approved-grid');
+            const noApprovedMsg = document.getElementById('no-approved-msg');
+            if (noApprovedMsg) noApprovedMsg.style.display = 'none';
+
+            const approvedCard = document.createElement('div');
+            approvedCard.className = 'review-card approved-card';
+            approvedCard.id = 'approved-card-' + reviewId;
+            approvedCard.style.borderTop = '3px solid var(--success)';
+            approvedCard.innerHTML = `
+              <div class="review-header" style="background: rgba(16, 185, 129, 0.08);">
+                <div>
+                  <span class="badge badge-present" style="background: rgba(16, 185, 129, 0.2); color: var(--success); border: 1px solid var(--success);">✓ Approved</span>
+                  <span style="font-size: 0.8rem; color: var(--text-muted); margin-left: 0.35rem;">Review #${reviewId}</span>
+                </div>
+                <span style="font-size: 0.75rem; color: var(--text-muted);">Just now</span>
+              </div>
+              <div class="review-body">
+                <div class="review-crop-container">
+                  <img src="/review/${reviewId}/chip" class="review-crop" alt="Approved Face Chip">
+                </div>
+                <div style="font-size: 0.85rem; line-height: 1.6; margin-top: 0.5rem;">
+                  <div style="font-weight: 700; font-size: 0.95rem; color: var(--text);">
+                    ${resolvedName}
+                  </div>
+                  <div style="font-size: 0.8rem; color: var(--text-muted); font-family: monospace;">
+                    Roll: <strong>${rollNo}</strong>
+                  </div>
+                  <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">
+                    Reason: Manual assignment by instructor
+                  </div>
+                </div>
+              </div>
+              <div class="review-actions" style="margin-top: 0.5rem;">
+                <button type="button" class="btn btn-secondary btn-sm" style="width: 100%; font-size: 0.8rem;" id="btn-undo-${reviewId}" onclick="undoReviewAssign('${reviewId}', '${sessionId}')">
+                  ↩ Undo Approval
+                </button>
+              </div>
+            `;
+            if (approvedGrid) {
+              approvedGrid.prepend(approvedCard);
+            }
+            const appCnt = document.getElementById('approved-count');
+            if (appCnt) appCnt.textContent = parseInt(appCnt.textContent || '0') + 1;
+          }
+
+          if (card) {
+            window.cardCache[reviewId] = card.outerHTML;
+            card.style.transition = 'all 0.3s ease';
+            card.style.opacity = '0';
+            card.style.transform = 'scale(0.9)';
+            setTimeout(() => {
+              card.remove();
+              const pCnt = document.getElementById('pending-count');
+              if (pCnt) {
+                const newCnt = Math.max(0, parseInt(pCnt.textContent || '1') - 1);
+                pCnt.textContent = newCnt;
+                if (newCnt === 0) {
+                  const pGrid = document.getElementById('pending-grid');
+                  if (pGrid) {
+                    pGrid.innerHTML = '<div class="card" id="no-pending-box" style="text-align: center; padding: 2.5rem; grid-column: 1 / -1;"><h3 style="color: var(--success); margin-bottom: 0.5rem;">🎉 No Pending Reviews!</h3><p style="color: var(--text-muted); font-size: 0.9rem;">All flagged faces for this session have been resolved or accepted.</p></div>';
+                  }
+                }
+              }
+            }, 300);
+          }
+        } else {
+          alert('Error resolving face: ' + (data.error || 'Server error'));
+          if (card) card.style.opacity = '1';
+          if (assignBtn) assignBtn.disabled = false;
+          if (rejectBtn) rejectBtn.disabled = false;
+          if (deferBtn) deferBtn.disabled = false;
+        }
+      } catch (err) {
+        console.error(err);
+        alert('Request failed: ' + err);
+        if (card) card.style.opacity = '1';
+        if (assignBtn) assignBtn.disabled = false;
+        if (rejectBtn) rejectBtn.disabled = false;
+        if (deferBtn) deferBtn.disabled = false;
+      }
+    }
+
+    async function undoReviewAssign(reviewId, sessionId) {
+      const csrfToken = '{{ csrf_token() }}';
+      const appCard = document.getElementById('approved-card-' + reviewId);
+      const undoBtn = document.getElementById('btn-undo-' + reviewId);
+      if (undoBtn) undoBtn.disabled = true;
+      if (appCard) appCard.style.opacity = '0.5';
+
+      try {
+        const res = await fetch('/review/' + reviewId + '/unassign', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            'X-CSRFToken': csrfToken,
+            'X-CSRF-Token': csrfToken
+          },
+          body: JSON.stringify({
+            csrf_token: csrfToken
+          })
+        });
+
+        const data = await res.json();
+        if (data.success || data.status === 'success') {
+          if (appCard) {
+            appCard.style.transition = 'all 0.3s ease';
+            appCard.style.opacity = '0';
+            appCard.style.transform = 'scale(0.9)';
+            setTimeout(() => {
+              appCard.remove();
+              const appCnt = document.getElementById('approved-count');
+              if (appCnt) {
+                const newAppCnt = Math.max(0, parseInt(appCnt.textContent || '1') - 1);
+                appCnt.textContent = newAppCnt;
+                if (newAppCnt === 0) {
+                  const noAppMsg = document.getElementById('no-approved-msg');
+                  if (noAppMsg) noAppMsg.style.display = 'block';
+                }
+              }
+            }, 300);
+          }
+
+          let pendingGrid = document.getElementById('pending-grid');
+          const noPendBox = document.getElementById('no-pending-box');
+          if (noPendBox) noPendBox.remove();
+
+          if (!pendingGrid) {
+            pendingGrid = document.createElement('div');
+            pendingGrid.className = 'review-grid';
+            pendingGrid.id = 'pending-grid';
+            const heading = document.querySelector('h2');
+            if (heading && heading.nextSibling) {
+              heading.parentNode.insertBefore(pendingGrid, heading.nextSibling);
+            }
+          }
+
+          if (window.cardCache && window.cardCache[reviewId]) {
+            const tempDiv = document.createElement('div');
+            tempDiv.innerHTML = window.cardCache[reviewId];
+            const restoredCard = tempDiv.firstElementChild;
+            restoredCard.style.opacity = '1';
+            const aBtn = restoredCard.querySelector('#btn-assign-' + reviewId);
+            if (aBtn) aBtn.disabled = false;
+            const rBtn = restoredCard.querySelector('#btn-reject-' + reviewId);
+            if (rBtn) rBtn.disabled = false;
+            const dBtn = restoredCard.querySelector('#btn-defer-' + reviewId);
+            if (dBtn) dBtn.disabled = false;
+            pendingGrid.prepend(restoredCard);
+          } else {
+            const newCard = document.createElement('div');
+            newCard.className = 'review-card';
+            newCard.id = 'review-card-' + reviewId;
+            newCard.innerHTML = `
+              <div class="review-header">
+                <div>
+                  <span class="badge badge-review">REOPENED</span>
+                  <span style="font-size: 0.8rem; color: var(--text-muted); margin-left: 0.35rem;">Review #${reviewId}</span>
+                </div>
+                <a href="/photo/${reviewId}" target="_blank" class="btn btn-secondary btn-sm" style="font-size: 0.7rem;">
+                  View Full Photo ↗
+                </a>
+              </div>
+              <div class="review-body">
+                <div class="review-crop-container">
+                  <img src="/review/${reviewId}/chip" class="review-crop" alt="Flagged Face Crop">
+                </div>
+                <div style="font-size: 0.85rem; line-height: 1.6; margin-top: 0.35rem;">
+                  <div><strong>Status:</strong> Returned to pending review</div>
+                </div>
+              </div>
+              <div class="review-actions">
+                <div style="display: flex; gap: 0.35rem;">
+                  <select class="form-control" style="padding: 0.35rem; font-size: 0.8rem;" id="select-roll-${reviewId}">
+                    <option value="" disabled selected>Select Student...</option>
+                    {% for s in students %}
+                      <option value="{{ s.roll_no }}">{{ s.roll_no }} - {{ s.name }}</option>
+                    {% endfor %}
+                  </select>
+                  <button type="button" class="btn btn-success btn-sm" id="btn-assign-${reviewId}" onclick="submitReviewAction('${reviewId}', 'assign', '${sessionId}')">
+                    Assign
+                  </button>
+                </div>
+                <div style="display: flex; gap: 0.35rem; margin-top: 0.25rem;">
+                  <button type="button" class="btn btn-danger btn-sm" style="flex: 1;" id="btn-reject-${reviewId}" onclick="submitReviewAction('${reviewId}', 'reject', '${sessionId}')">
+                    Reject
+                  </button>
+                </div>
+              </div>
+            `;
+            pendingGrid.prepend(newCard);
+          }
+
+          const pCnt = document.getElementById('pending-count');
+          if (pCnt) {
+            pCnt.textContent = parseInt(pCnt.textContent || '0') + 1;
+          }
+        } else {
+          alert('Error rolling back approval: ' + (data.error || 'Server error'));
+          if (undoBtn) undoBtn.disabled = false;
+          if (appCard) appCard.style.opacity = '1';
+        }
+      } catch (err) {
+        console.error(err);
+        alert('Request failed: ' + err);
+        if (undoBtn) undoBtn.disabled = false;
+        if (appCard) appCard.style.opacity = '1';
+      }
     }
   </script>
 </body>
@@ -1289,32 +1957,162 @@ def review_contact_sheet(session_id: int):
 
     students = conn.execute("SELECT roll_no, name FROM students ORDER BY roll_no ASC;").fetchall()
 
+    # Pre-populate manually approved faces
+    approved_items = conn.execute(
+        """
+        SELECT nr.*, s.name as resolved_name
+        FROM needs_review nr
+        LEFT JOIN students s ON nr.resolved_roll_no = s.roll_no
+        WHERE nr.session_id = ? AND nr.status = 'RESOLVED'
+        ORDER BY nr.resolved_at DESC, nr.id DESC;
+        """,
+        (session_id,)
+    ).fetchall()
+
     return render_template_string(
         REVIEW_CONTACT_SHEET_HTML,
         css=BASE_CSS,
         session=sess_row,
         items=items,
         students=students,
+        approved_items=approved_items,
     )
 
 
 # -----------------------------------------------------------------------------
-# Review Actions: Assign, Defer, Reject
+# Review Actions: Assign, Defer, Reject, and Resolve
 # -----------------------------------------------------------------------------
+
+@app.route("/review/<int:review_id>/resolve", methods=["POST"])
+@login_required
+def action_resolve_review(review_id: int):
+    """
+    Unified endpoint to resolve a flagged face review item.
+    Always returns JSON response (never redirect or rendered HTML).
+    Verification remarks are optional; defaults to 'Manual assignment by instructor' or 'Manual reject by instructor'.
+    Commits action, previous state, new state, and reason to audit_log.
+    """
+    try:
+        req_json = request.get_json(silent=True) or {}
+        action = (request.form.get("action") or req_json.get("action") or "").strip().lower()
+        reason = (request.form.get("reason") or req_json.get("reason") or "").strip()
+        roll_no = (request.form.get("roll_no") or req_json.get("roll_no") or "").strip()
+        session_id_val = request.form.get("session_id") or req_json.get("session_id")
+
+        conn = get_db()
+        item = conn.execute("SELECT * FROM needs_review WHERE id = ?;", (review_id,)).fetchone()
+        if not item:
+            return jsonify({"success": False, "error": f"Review item #{review_id} not found."}), 404
+
+        session_id = session_id_val or item["session_id"]
+        if not action:
+            action = "assign" if roll_no else "reject"
+
+        if action == "assign":
+            if not roll_no:
+                return jsonify({"success": False, "error": "Roll number is required for assignment."}), 400
+
+            if not reason:
+                reason = "Manual assignment by instructor"
+
+            st_row = conn.execute("SELECT name FROM students WHERE roll_no = ?;", (roll_no,)).fetchone()
+            student_name = st_row["name"] if st_row else roll_no
+
+            db.resolve_needs_review_assigned(
+                review_id=review_id,
+                session_id=session_id,
+                roll_no=roll_no,
+                reason=reason,
+                performed_by="admin",
+                db_path=APP_CONFIG["db_path"],
+            )
+            flash(f"Face #{review_id} successfully assigned to {roll_no} (Attendance marked PRESENT, manual=1).", "success")
+            return jsonify({
+                "success": True,
+                "status": "success",
+                "action": "assign",
+                "review_id": review_id,
+                "roll_no": roll_no,
+                "student_name": student_name,
+                "reason": reason,
+                "chip_url": f"/review/{review_id}/chip",
+            }), 200
+
+        elif action == "reject":
+            if not reason:
+                reason = "Manual reject by instructor"
+
+            emb = None
+            if item["source_photo_path"] and os.path.exists(item["source_photo_path"]):
+                try:
+                    from models import get_models
+                    models = get_models()
+                    img = cv2.imread(item["source_photo_path"])
+                    if img is not None:
+                        fb = (item["face_x"], item["face_y"], item["face_w"], item["face_h"])
+                        chip = models.align_face(img, fb)
+                        feat = models.recognizer.extract_embedding(chip).flatten().astype(np.float32)
+                        norm = np.linalg.norm(feat)
+                        if norm > 1e-6:
+                            emb = feat / norm
+                except Exception:
+                    pass
+
+            db.resolve_needs_review_rejected(
+                review_id=review_id,
+                session_id=session_id,
+                reason=reason,
+                embedding=emb,
+                performed_by="admin",
+                db_path=APP_CONFIG["db_path"],
+            )
+            flash(f"Face #{review_id} rejected as visitor/impostor (stored into rejected_faces & audit_log).", "success")
+            return jsonify({
+                "success": True,
+                "status": "success",
+                "action": "reject",
+                "review_id": review_id,
+                "reason": reason,
+            }), 200
+
+        elif action == "defer":
+            flash(f"Review #{review_id} deferred.", "success")
+            return jsonify({
+                "success": True,
+                "status": "success",
+                "action": "defer",
+                "review_id": review_id,
+            }), 200
+
+        else:
+            return jsonify({
+                "success": False,
+                "error": f"Invalid action '{action}'. Must be 'assign', 'reject', or 'defer'."
+            }), 400
+
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
 
 @app.route("/session/<int:session_id>/review/<int:review_id>/assign", methods=["POST"])
 @login_required
 def action_assign(session_id: int, review_id: int):
-    roll_no = request.form.get("roll_no", "").strip()
-    reason = request.form.get("reason", "").strip()
-    if not roll_no:
-        flash("Roll number is required.", "error")
-        return redirect(url_for("review_contact_sheet", session_id=session_id))
-    if not reason:
-        flash("A typed reason is mandatory for assigning an identity.", "error")
-        return redirect(url_for("review_contact_sheet", session_id=session_id))
-
     try:
+        req_json = request.get_json(silent=True) or {}
+        roll_no = (request.form.get("roll_no") or req_json.get("roll_no") or "").strip()
+        reason = (request.form.get("reason") or req_json.get("reason") or "").strip()
+        if not roll_no:
+            if request.is_json or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+                return jsonify({"success": False, "error": "Roll number is required."}), 400
+            flash("Roll number is required.", "error")
+            return redirect(url_for("review_contact_sheet", session_id=session_id))
+
+        if not reason:
+            reason = "Manual assignment by instructor"
+
+        st_row = get_db().execute("SELECT name FROM students WHERE roll_no = ?;", (roll_no,)).fetchone()
+        student_name = st_row["name"] if st_row else roll_no
+
         db.resolve_needs_review_assigned(
             review_id=review_id,
             session_id=session_id,
@@ -1323,11 +2121,24 @@ def action_assign(session_id: int, review_id: int):
             performed_by="admin",
             db_path=APP_CONFIG["db_path"],
         )
+        if request.is_json or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return jsonify({
+                "success": True,
+                "status": "success",
+                "action": "assign",
+                "review_id": review_id,
+                "roll_no": roll_no,
+                "student_name": student_name,
+                "reason": reason,
+                "chip_url": f"/review/{review_id}/chip"
+            }), 200
         flash(f"Face #{review_id} successfully assigned to {roll_no} (Attendance marked PRESENT, manual=1).", "success")
+        return redirect(url_for("review_contact_sheet", session_id=session_id))
     except Exception as e:
+        if request.is_json or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return jsonify({"success": False, "error": str(e)}), 500
         flash(f"Error assigning face #{review_id}: {e}", "error")
-
-    return redirect(url_for("review_contact_sheet", session_id=session_id))
+        return redirect(url_for("review_contact_sheet", session_id=session_id))
 
 
 @app.route("/session/<int:session_id>/review/<int:review_id>/defer", methods=["POST"])
@@ -1341,9 +2152,12 @@ def action_defer(session_id: int, review_id: int):
 @app.route("/session/<int:session_id>/review/<int:review_id>/reject", methods=["POST"])
 @login_required
 def action_reject(session_id: int, review_id: int):
-    reason = request.form.get("reason", "Visitor / Impostor not enrolled").strip()
+    reason = request.form.get("reason", "").strip()
+    if not reason:
+        reason = "Manual reject by instructor"
+
     try:
-        # Extract face embedding if possible for Phase 7 feedstock
+        # Extract face embedding if possible for feedstock
         item = db.get_needs_review_item(review_id, APP_CONFIG["db_path"])
         emb = None
         if item and os.path.exists(item["source_photo_path"]):
@@ -1354,7 +2168,7 @@ def action_reject(session_id: int, review_id: int):
                 if img is not None:
                     fb = (item["face_x"], item["face_y"], item["face_w"], item["face_h"])
                     chip = models.align_face(img, fb)
-                    feat = models.recognizer.feature(chip).flatten().astype(np.float32)
+                    feat = models.recognizer.extract_embedding(chip).flatten().astype(np.float32)
                     norm = np.linalg.norm(feat)
                     if norm > 1e-6:
                         emb = feat / norm
@@ -1369,11 +2183,140 @@ def action_reject(session_id: int, review_id: int):
             performed_by="admin",
             db_path=APP_CONFIG["db_path"],
         )
-        flash(f"Face #{review_id} rejected as visitor/impostor (stored into rejected_faces).", "success")
+        flash(f"Face #{review_id} rejected as visitor/impostor (stored into rejected_faces & audit_log).", "success")
     except Exception as e:
         flash(f"Error rejecting face #{review_id}: {e}", "error")
 
     return redirect(url_for("review_contact_sheet", session_id=session_id))
+
+
+@app.route("/review/<int:review_id>/unassign", methods=["POST"])
+@login_required
+def unassign_review(review_id: int):
+    """
+    Rolls back an approved review item:
+    - Deletes corresponding attendance record from attendance for this session.
+    - Resets needs_review.status = 'PENDING'.
+    - Deletes any embedding with source IN ('review_approval', 'review_confirmed') tied to this review item.
+    - Records 'MANUAL_UNASSIGN' in audit_log.
+    - Returns JSON with success: True and updated session metrics (present, review, absent).
+    """
+    try:
+        res = db.unassign_review_item(review_id=review_id, performed_by="admin", db_path=APP_CONFIG["db_path"])
+        return jsonify({
+            "success": True,
+            "status": "success",
+            "present": res["present"],
+            "review": res["review"],
+            "absent": res["absent"],
+            "confirmed_present": res["confirmed_present"],
+            "to_be_verified": res["to_be_verified"],
+            "derived_absent": res["derived_absent"],
+            "review_id": review_id,
+            "session_id": res["session_id"],
+        }), 200
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+
+
+@app.route("/session/<int:session_id>/student/<roll_no>/mark_present", methods=["POST"])
+@login_required
+def mark_student_present(session_id: int, roll_no: str):
+    """
+    Directly marks a student (e.g. from zero-candidate cards) as PRESENT (manual=1).
+    Does not require a reason parameter; automatically populates
+    'Manual override (zero-candidate)' to maintain audit log integrity.
+    """
+    conn = get_db()
+    st = conn.execute("SELECT student_ref_id, name FROM students WHERE roll_no = ?;", (roll_no,)).fetchone()
+    if not st:
+        abort(404, description=f"Student '{roll_no}' not found.")
+
+    student_ref_id = st["student_ref_id"]
+    req_json = request.get_json(silent=True) or {}
+    reason = request.form.get("reason") or req_json.get("reason", "")
+    reason = reason.strip() if (reason and reason.strip()) else "Manual override (zero-candidate)"
+
+    prev_att = conn.execute(
+        "SELECT status, manual FROM attendance WHERE session_id = ? AND student_ref_id = ?;",
+        (session_id, student_ref_id)
+    ).fetchone()
+    prev_status = prev_att["status"] if prev_att else "UNRECORDED"
+
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO attendance (session_id, roll_no, student_ref_id, timestamp, confidence, status, manual)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP, 1.0, 'PRESENT', 1)
+            ON CONFLICT(session_id, student_ref_id) DO UPDATE SET
+                status = 'PRESENT',
+                manual = 1,
+                timestamp = CURRENT_TIMESTAMP;
+            """,
+            (session_id, roll_no, student_ref_id)
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_log (
+                session_id, action, target_type, target_id, previous_value, new_value, reason, performed_by
+            ) VALUES (?, 'MANUAL_ATTENDANCE_OVERRIDE', 'STUDENT', ?, ?, 'status=PRESENT,manual=1', ?, 'admin');
+            """,
+            (session_id, roll_no, f"status={prev_status}", reason)
+        )
+
+    # Re-calculate counts
+    confirmed_present = conn.execute(
+        "SELECT COUNT(DISTINCT roll_no) as cnt FROM attendance WHERE session_id = ? AND status = 'PRESENT';",
+        (session_id,)
+    ).fetchone()["cnt"]
+    to_be_verified = conn.execute(
+        "SELECT COUNT(id) as cnt FROM needs_review WHERE session_id = ? AND (status = 'PENDING' OR status = 'UNRESOLVED');",
+        (session_id,)
+    ).fetchone()["cnt"]
+    total_enrolled = conn.execute("SELECT COUNT(*) as cnt FROM students;").fetchone()["cnt"]
+    derived_absent = max(0, total_enrolled - (confirmed_present + to_be_verified))
+
+    if request.is_json or request.headers.get("X-Requested-With") == "XMLHttpRequest" or not request.form.get("redirect"):
+        return jsonify({
+            "status": "success",
+            "roll_no": roll_no,
+            "session_id": session_id,
+            "name": st["name"],
+            "confirmed_present": confirmed_present,
+            "to_be_verified": to_be_verified,
+            "derived_absent": derived_absent,
+            "message": f"{roll_no} ({st['name']}) marked PRESENT.",
+        }), 200
+
+    flash(f"Student {roll_no} ({st['name']}) marked PRESENT.", "success")
+    return redirect(url_for("session_sheet", session_id=session_id))
+
+
+@app.route("/session/<int:session_id>/student/<roll_no>/unmark_present", methods=["POST"])
+@login_required
+def unmark_student_present_route(session_id: int, roll_no: str):
+    """
+    Rolls back attendance marking for a student in a session:
+    - Deletes the student's attendance row for this session.
+    - Records 'MANUAL_UNMARK_PRESENT' in audit_log.
+    - Returns JSON with updated session metrics.
+    """
+    try:
+        res = db.unmark_student_present(session_id=session_id, roll_no=roll_no, performed_by="admin", db_path=APP_CONFIG["db_path"])
+        return jsonify({
+            "success": True,
+            "status": "success",
+            "present": res["present"],
+            "review": res["review"],
+            "absent": res["absent"],
+            "confirmed_present": res["confirmed_present"],
+            "to_be_verified": res["to_be_verified"],
+            "derived_absent": res["derived_absent"],
+            "session_id": session_id,
+            "roll_no": roll_no,
+        }), 200
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 400
 
 
 # -----------------------------------------------------------------------------
@@ -1391,8 +2334,7 @@ def edit_attendance(session_id: int):
         flash("Roll number is required.", "error")
         return redirect(url_for("session_sheet", session_id=session_id))
     if not reason:
-        flash("A typed reason is mandatory when manually altering attendance records.", "error")
-        return redirect(url_for("session_sheet", session_id=session_id))
+        reason = "Manual override by instructor"
 
     try:
         db.update_attendance_manual(
@@ -1411,9 +2353,10 @@ def edit_attendance(session_id: int):
 
 
 # -----------------------------------------------------------------------------
-# Route: Streamed CSV Export (GET /session/<id>/export-csv)
+# Route: Streamed CSV Export (GET /session/<id>/export and /session/<id>/export-csv)
 # -----------------------------------------------------------------------------
 
+@app.route("/session/<int:session_id>/export")
 @app.route("/session/<int:session_id>/export-csv")
 @login_required
 def export_csv(session_id: int):
@@ -1422,70 +2365,96 @@ def export_csv(session_id: int):
     if not sess:
         abort(404, description="Session not found.")
 
-    filename = f"attendance_session_{session_id}_{sess['session_name']}.csv"
+    date_str = str(sess["session_date"] or datetime.date.today().isoformat())
+    filename = f"attendance_session_{session_id}_{date_str}.csv"
     headers = {
         "Content-Disposition": f"attachment; filename={filename}",
         "Content-Type": "text/csv; charset=utf-8",
     }
-    return Response(db.stream_attendance_csv(session_id, APP_CONFIG["db_path"]), headers=headers)
+    return Response(db.stream_session_export_csv(session_id, APP_CONFIG["db_path"]), headers=headers)
 
 
 # -----------------------------------------------------------------------------
 # Route: Dynamic Crop & Photo Serving
 # -----------------------------------------------------------------------------
 
+@app.route("/review/<int:review_id>/chip")
 @app.route("/crop/<int:review_id>")
 @login_required
-def serve_crop(review_id: int):
-    """Serves the face chip extracted dynamically from source_photo_path."""
-    item = db.get_needs_review_item(review_id, APP_CONFIG["db_path"])
-    if not item:
-        abort(404)
+def serve_review_chip(review_id: int):
+    """
+    Serves the detected face crop BLOB from needs_review.face_chip as image/jpeg.
+    If face_chip is not yet stored, dynamically extracts it from source_photo_path,
+    caches it into needs_review.face_chip, and streams the JPEG bytes.
+    """
+    conn = get_db()
+    cols = [c[1] for c in conn.execute("PRAGMA table_info(needs_review);").fetchall()]
+    has_chip_col = "face_chip" in cols
 
-    src_path = item["source_photo_path"]
-    if not os.path.exists(src_path):
-        abort(404)
+    row = conn.execute(
+        f"SELECT id, session_id, source_photo_path, face_x, face_y, face_w, face_h {', face_chip' if has_chip_col else ''} FROM needs_review WHERE id = ?;",
+        (review_id,)
+    ).fetchone()
 
-    # Convert HEIC if needed
-    ext = os.path.splitext(src_path)[1].lower()
-    read_path = src_path
-    temp_file = None
-    if ext in [".heic", ".hif"]:
-        tfile = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
-        temp_file = tfile.name
-        tfile.close()
-        cmd = ["/usr/bin/sips", "-s", "format", "jpeg", src_path, "--out", temp_file]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        read_path = temp_file
+    if not row:
+        abort(404, description=f"Review item #{review_id} not found.")
 
-    try:
-        img = cv2.imread(read_path)
-        if img is None:
-            abort(500, description="Failed to read image.")
+    if has_chip_col and row["face_chip"]:
+        return Response(row["face_chip"], mimetype="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
-        fx, fy, fw, fh = item["face_x"], item["face_y"], item["face_w"], item["face_h"]
-        h, w = img.shape[:2]
+    src_path = row["source_photo_path"]
+    chip_bytes = None
 
-        # Add 15% margin around face box
-        pad_x = int(fw * 0.15)
-        pad_y = int(fh * 0.15)
-        x1 = max(0, fx - pad_x)
-        y1 = max(0, fy - pad_y)
-        x2 = min(w, fx + fw + pad_x)
-        y2 = min(h, fy + fh + pad_y)
+    if src_path and os.path.exists(src_path):
+        ext = os.path.splitext(src_path)[1].lower()
+        read_path = src_path
+        temp_file = None
+        if ext in [".heic", ".hif"]:
+            tfile = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+            temp_file = tfile.name
+            tfile.close()
+            cmd = ["/usr/bin/sips", "-s", "format", "jpeg", src_path, "--out", temp_file]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            read_path = temp_file
 
-        crop = img[y1:y2, x1:x2]
-        if crop.size == 0:
-            crop = img
+        try:
+            img = cv2.imread(read_path)
+            if img is not None:
+                fx, fy, fw, fh = row["face_x"], row["face_y"], row["face_w"], row["face_h"]
+                h, w = img.shape[:2]
+                pad_x = int(fw * 0.15)
+                pad_y = int(fh * 0.15)
+                x1 = max(0, fx - pad_x)
+                y1 = max(0, fy - pad_y)
+                x2 = min(w, fx + fw + pad_x)
+                y2 = min(h, fy + fh + pad_y)
+                crop = img[y1:y2, x1:x2]
+                if crop.size > 0:
+                    success, buffer = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    if success:
+                        chip_bytes = buffer.tobytes()
+        except Exception:
+            pass
+        finally:
+            if temp_file and os.path.exists(temp_file):
+                os.remove(temp_file)
 
-        success, buffer = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        if not success:
-            abort(500)
+    if chip_bytes is None:
+        placeholder = np.zeros((112, 112, 3), dtype=np.uint8)
+        placeholder[:] = (35, 30, 25)
+        cv2.circle(placeholder, (56, 45), 20, (140, 130, 120), -1)
+        cv2.ellipse(placeholder, (56, 95), (32, 22), 0, 0, 360, (140, 130, 120), -1)
+        _, enc = cv2.imencode(".jpg", placeholder, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        chip_bytes = enc.tobytes()
 
-        return Response(buffer.tobytes(), mimetype="image/jpeg")
-    finally:
-        if temp_file and os.path.exists(temp_file):
-            os.remove(temp_file)
+    if has_chip_col and chip_bytes:
+        try:
+            with conn:
+                conn.execute("UPDATE needs_review SET face_chip = ? WHERE id = ?;", (chip_bytes, review_id))
+        except Exception:
+            pass
+
+    return Response(chip_bytes, mimetype="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.route("/photo/<int:review_id>")
@@ -2072,6 +3041,11 @@ ENROLL_HTML = """
       formData.append("roll_no", rollNo);
       formData.append("name", name);
 
+      // Include CSRF token
+      const csrfInput = document.querySelector('input[name="csrf_token"]');
+      const csrfVal = (csrfInput && csrfInput.value) ? csrfInput.value : '{{ csrf_token() }}';
+      formData.append("csrf_token", csrfVal);
+
       slots.forEach((s, idx) => {
         formData.append("photos", s.blob, s.name || `capture_${idx + 1}.jpg`);
       });
@@ -2080,7 +3054,10 @@ ENROLL_HTML = """
         const res = await fetch("/enroll", {
           method: "POST",
           body: formData,
-          headers: { "X-Requested-With": "XMLHttpRequest" }
+          headers: {
+            "X-Requested-With": "XMLHttpRequest",
+            "X-CSRFToken": csrfVal
+          }
         });
         const data = await res.json();
 
@@ -2194,15 +3171,68 @@ def decode_image_in_memory(raw_bytes: bytes, filename: str = "") -> np.ndarray:
 # Routes: Student Enrollment & Management
 # -----------------------------------------------------------------------------
 
-@app.route("/student/<int:student_ref_id>/thumbnail")
+DEFAULT_AVATAR_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="0 0 112 112" fill="none">
+  <rect width="112" height="112" rx="12" fill="#1e293b"/>
+  <circle cx="56" cy="40" r="18" fill="#64748b"/>
+  <path d="M26 94c0-16.569 13.431-30 30-30s30 13.431 30 30" fill="#64748b"/>
+</svg>"""
+
+@app.url_defaults
+def add_thumbnail_url_defaults(endpoint, values):
+    if endpoint in ("serve_student_thumbnail", "serve_student_thumbnail_by_roll") and "roll_no" not in values and "student_ref_id" in values:
+        values["roll_no"] = values.pop("student_ref_id")
+
+@app.route("/student/<roll_no>/thumbnail", endpoint="serve_student_thumbnail")
 @login_required
-def serve_student_thumbnail(student_ref_id: int):
-    """Serves 112x112 JPEG face chip thumbnail stored as BLOB in SQLite."""
+def serve_student_thumbnail(roll_no: str):
+    """
+    Streams the downsampled JPEG thumbnail BLOB from face_embeddings (where is_primary = 1)
+    with an inline SVG fallback if missing.
+    Accepts roll_no or numeric student_ref_id.
+    """
+    lookup = str(roll_no).strip()
     conn = get_db()
-    row = conn.execute("SELECT thumbnail FROM students WHERE student_ref_id = ?;", (student_ref_id,)).fetchone()
+
+    # Query face_embeddings where is_primary = 1
+    row = conn.execute(
+        """
+        SELECT fe.thumbnail
+        FROM face_embeddings fe
+        JOIN students s ON fe.student_id = s.student_ref_id
+        WHERE (s.roll_no = ? OR CAST(s.student_ref_id AS TEXT) = ?)
+          AND fe.is_primary = 1
+          AND fe.thumbnail IS NOT NULL
+        LIMIT 1;
+        """,
+        (lookup, lookup)
+    ).fetchone()
+
+    # Fallback: any thumbnail from face_embeddings
     if not row or not row["thumbnail"]:
-        abort(404, description="Student thumbnail not found.")
-    return Response(row["thumbnail"], mimetype="image/jpeg")
+        row = conn.execute(
+            """
+            SELECT fe.thumbnail
+            FROM face_embeddings fe
+            JOIN students s ON fe.student_id = s.student_ref_id
+            WHERE (s.roll_no = ? OR CAST(s.student_ref_id AS TEXT) = ?)
+              AND fe.thumbnail IS NOT NULL
+            ORDER BY fe.is_primary DESC, fe.id DESC
+            LIMIT 1;
+            """,
+            (lookup, lookup)
+        ).fetchone()
+
+    # Fallback: thumbnail column in students table
+    if not row or not row["thumbnail"]:
+        row = conn.execute(
+            "SELECT thumbnail FROM students WHERE roll_no = ? OR CAST(student_ref_id AS TEXT) = ?;",
+            (lookup, lookup)
+        ).fetchone()
+
+    if row and row["thumbnail"]:
+        return Response(row["thumbnail"], mimetype="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+    return Response(DEFAULT_AVATAR_SVG, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.route("/student/<roll_no>/delete", methods=["POST"])
@@ -2657,6 +3687,7 @@ NEW_SESSION_HTML = """
 @login_required
 def new_session():
     if request.method == "POST":
+        session_id_input = request.form.get("session_id") or request.form.get("session")
         session_name = request.form.get("session_name", "").strip()
         session_date = request.form.get("session_date", "").strip()
 
@@ -2699,29 +3730,54 @@ def new_session():
                 blur_threshold=APP_CONFIG["blur_threshold"],
             )
 
-            sess_id = res["session"]["id"]
-            total_faces = res["summary"]["total_faces_detected"]
-            auto_present = res["summary"]["total_auto_present_marks"]
-            needs_review = res["summary"]["total_needs_review_entries"]
+            # Safely resolve session_id without throwing KeyError
+            sess_id = None
+            if isinstance(res, dict):
+                sess_id = res.get("session_id")
+                if sess_id is None and isinstance(res.get("session"), dict):
+                    sess_id = res.get("session", {}).get("id")
+            if sess_id is None and session_id_input:
+                try:
+                    sess_id = int(session_id_input)
+                except ValueError:
+                    sess_id = session_id_input
+
+            if sess_id is None:
+                raise KeyError("Could not determine session_id from batch processing result or request form.")
+
+            sess_id = int(sess_id)
+
+            conn = get_db()
+            confirmed_present = conn.execute(
+                "SELECT COUNT(DISTINCT roll_no) as cnt FROM attendance WHERE session_id = ? AND status = 'PRESENT';",
+                (sess_id,)
+            ).fetchone()["cnt"]
+
+            to_be_verified = conn.execute(
+                "SELECT COUNT(id) as cnt FROM needs_review WHERE session_id = ? AND (status = 'PENDING' OR status = 'UNRESOLVED');",
+                (sess_id,)
+            ).fetchone()["cnt"]
+
+            total_enrolled = conn.execute("SELECT COUNT(*) as cnt FROM students;").fetchone()["cnt"]
+            derived_absent = max(0, total_enrolled - (confirmed_present + to_be_verified))
 
             # Audit log
             try:
-                conn = get_db()
                 with conn:
                     conn.execute(
                         """
                         INSERT INTO audit_log (session_id, action, target_type, target_id, previous_value, new_value, reason, performed_by)
                         VALUES (?, 'PROCESS_BATCH_SESSION', 'SESSION', ?, NULL, ?, 'Web session upload & batch execution', 'admin');
                         """,
-                        (sess_id, str(sess_id), f"Processed {len(saved_paths)} photos: {auto_present} present, {needs_review} review")
+                        (sess_id, str(sess_id), f"Processed {len(saved_paths)} photos: {confirmed_present} confirmed present, {to_be_verified} to be verified, {derived_absent} derived absent")
                     )
             except Exception:
                 pass
 
             flash(
-                f"🎉 Session #{sess_id} ('{session_name}') processed successfully! "
-                f"Detected {total_faces} faces across {len(saved_paths)} photos: "
-                f"{auto_present} marked PRESENT, {needs_review} pending human review.",
+                f"✅ Session #{sess_id} ('{session_name}') processed successfully! "
+                f"Live Attendance: {confirmed_present} Confirmed Present &bull; {to_be_verified} To Be Verified &bull; {derived_absent} Derived Absent "
+                f"(Total Enrolled Cohort: {total_enrolled}).",
                 "success"
             )
             return redirect(url_for("session_sheet", session_id=sess_id))
