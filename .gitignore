@@ -7,8 +7,12 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite*
+*.enc
 *.bak
 data/
+gallery/
+backups/
 enrollments/
 composites/
 reports/

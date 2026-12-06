@@ -1,87 +1,107 @@
-# Face Attendance System - Agent Specification
+# AGENTS.md — Repository Rules & Architecture Guide
 
-## Overview & Architecture
-This project is an automated face recognition attendance system built with OpenCV DNN models:
-- **YuNet**: Lightweight face detection (`face_detection_yunet_2023mar.onnx`)
-- **SFace**: 128-dimensional face recognition (`face_recognition_sface_2021dec.onnx`)
-
-Development is organized into sequential, isolated phases:
-- **Phase 1 (Completed)**: Core Foundation & Ingestion Pipeline (Models loader, Database schema, Download/checksums, Image intake with HEIC and EXIF orientation handling).
-- **Phase 2 (Current)**: Synthetic Data Generation (`synthetic_data.py` - sample images augmentation into `enrollments/<roll_no>_<name>/` with 5 shots each, 4–5 synthetic class-photo composites, contact sheet generation, all outputs labeled synthetic).
-- **Phase 3**: Real-time Recognition, Student Enrollment & Attendance Logging UI (Do not begin until Phase 2 is finalized).
-
----
-
-## Approved Dependency Stack
-To preserve system stability and avoid dependency bloat, dependencies are strictly constrained to:
-- `python >= 3.9`
-- `opencv-python` (OpenCV DNN with YuNet and SFace support)
-- `numpy` (Tensor and embedding matrix operations)
-- `pyyaml` (Configuration loading)
-- `pillow` (EXIF orientation extraction and fallback preprocessing)
-- `sqlite3` (Built-in standard library database engine)
-
-No additional dependencies may be added without explicit approval.
+## Project Overview
+This repository implements an end-to-end classroom face-recognition attendance system:
+1. **Enrollment & Intake** (`enroll.py`, `intake.py`)
+2. **Detection & Alignment** (`detect.py`)
+3. **Embedding & Recognition** (`recognize.py`, `recognizers/`)
+4. **Batch Processing & Threshold Gating** (`process_batch.py`, `calibration.json`)
+5. **Persistence & Migrations** (`db/`, `migrations/`)
+6. **Admin & Review Dashboard** (`dashboard/`)
+7. **Evaluation & Drift Monitoring** (`eval/`)
 
 ---
 
-## Data Model & Applied Patches
+## Critical Guardrails (Non-Negotiable)
 
-### Schema
-```sql
-PRAGMA foreign_keys = ON;
+1. **Zero Student Data Exposure**
+   - Never read, modify, delete, log, or stage local SQLite databases (`*.db`, `*.sqlite*`), encrypted backups (`*.enc`), enrolled student photo galleries, `.env`, or local `config.yaml`.
+   - Always use `scripts/synthetic_data.py` or temporary in-memory/tempdir SQLite instances inside automated tests.
+   - Preserve all privacy, encryption, and retention mechanisms (`scripts/backup_encrypted.py`, `scripts/cleanup_retention.py`, `docs/dpdp_compliance.md`, `docs/threat_model.md`).
 
-CREATE TABLE students (
-    roll_no TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+2. **ArcFace Is the Sole Active Recognizer**
+   - `ArcFace` (`recognizers/arcface.py`) is the required default across `config.example.yaml`, `calibration.json`, `download_models.py`, `enroll.py`, `recognize.py`, and `process_batch.py`.
+   - Keep `recognizers/sface.py` and `scripts/migrate_to_arcface.py` intact **only** for historical reproducibility and `eval/benchmark_recognizers.py`. Never revert default configs or enrollment pipelines to SFace.
 
-CREATE TABLE face_embeddings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    roll_no TEXT NOT NULL,
-    embedding BLOB NOT NULL,
-    image_path TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (roll_no) REFERENCES students(roll_no) ON DELETE CASCADE
-);
+3. **Immutable Database Migrations**
+   - Never modify existing files in `migrations/migration_00*.py`.
+   - Any schema change must be added as a new sequential migration and applied via `migrations/runner.py`.
 
-CREATE TABLE sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_name TEXT NOT NULL,
-    session_date DATE NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+---
 
-CREATE TABLE attendance (
-    session_id INTEGER NOT NULL,
-    roll_no TEXT NOT NULL,
-    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    confidence REAL NOT NULL,
-    status TEXT NOT NULL DEFAULT 'PRESENT',
-    PRIMARY KEY (session_id, roll_no),
-    FOREIGN KEY (roll_no) REFERENCES students(roll_no) ON DELETE CASCADE,
-    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
+## Repository Structure
+
+```text
+├── AGENTS.md                  # Agent rules and architectural boundaries
+├── README.md                  # Setup, workflows, and project overview
+├── calibration.json           # Calibrated ArcFace similarity & margin thresholds
+├── config.example.yaml        # Template configuration (copy to config.yaml)
+├── requirements.txt           # Pinned runtime dependencies
+├── requirements-dev.txt       # Testing and linting dependencies
+├── detect.py                  # Face detection pipeline
+├── enroll.py                  # Student enrollment CLI/logic
+├── intake.py                  # Session media intake and validation
+├── models.py                  # Core domain dataclasses / schemas
+├── process_batch.py           # End-to-end batch attendance processor
+├── recognize.py               # Embedding extraction and matching logic
+├── download_models.py         # Fetches required ONNX weights
+├── run_batch.sh               # Entry script for batch attendance runs
+├── run_dashboard.sh           # Entry script for launching the web dashboard
+├── db/                        # Modular SQLite persistence layer
+│   ├── __init__.py            # Re-exports public DB functions for compatibility
+│   ├── connection.py          # DB connection, pragmas, and encryption helpers
+│   ├── students.py            # Student records and embedding storage
+│   ├── sessions.py            # Attendance session metadata
+│   ├── attendance.py          # Attendance logs and deduplication queries
+│   └── review_queue.py        # Low-confidence / margin-review queue operations
+├── dashboard/                 # Modular web dashboard
+│   ├── app.py                 # Slim application entrypoint
+│   ├── auth.py                # Admin authentication and session checks
+│   ├── state.py               # Shared state and caching helpers
+│   ├── components/            # Reusable UI widgets and tables
+│   └── pages/                 # Route/page modules (enrollment, sessions, review)
+├── recognizers/               # Recognizer abstraction & implementations
+│   ├── base.py                # Abstract recognizer interface
+│   ├── arcface.py             # Active production recognizer
+│   └── sface.py               # Legacy recognizer (benchmarking only)
+├── eval/                      # Calibration, benchmarking, and drift analysis
+│   ├── benchmark_recognizers.py
+│   ├── calibrate.py
+│   ├── clustering.py
+│   ├── dataset.py
+│   ├── distance_eval.py
+│   ├── drift_monitor.py
+│   ├── inventory.py
+│   ├── margin.py
+│   └── replay.py
+├── migrations/                # Ordered database schema migrations
+│   ├── runner.py
+│   └── migration_001.py ... migration_004.py
+├── scripts/                   # Operational, maintenance, and demo scripts
+│   ├── backup_encrypted.py
+│   ├── cleanup_retention.py
+│   ├── migrate_to_arcface.py
+│   ├── reconcile_review_queue.py
+│   ├── sanity_check_gallery.py
+│   ├── set_admin_password.py
+│   └── synthetic_data.py
+├── tests/                     # Automated pytest suite (feature-named)
+└── docs/                      # Compliance, security, model card, and walkthroughs
 ```
 
-### Noted Patches
-1. **Foreign Key Enforcement**: SQLite requires `PRAGMA foreign_keys = ON;` per connection.
-2. **Cascade Deletions**: Deleting a student cascades to remove corresponding embeddings and attendance records.
-3. **Natural Composite Primary Key**: `PRIMARY KEY (session_id, roll_no)` prevents accidental duplicate marks within the same attendance session.
-4. **BLOB Optimization**: 128-d float32 embeddings are packed as raw binary BLOBs (`.tobytes()`), unpacked via `np.frombuffer`.
+---
+
+## Coding Conventions
+
+- **SQL Isolation:** Keep all SQL queries inside `db/` submodules. `dashboard/`, `scripts/`, and CLI entrypoints must call `db` functions rather than executing raw SQL.
+- **Dashboard Modularity:** Keep `dashboard/app.py` under ~300 lines as a routing/layout entrypoint. Place reusable UI blocks in `dashboard/components/` and view logic in `dashboard/pages/`.
+- **Backward-Compatible Exports:** Any function moved out of `db.py` into `db/*.py` must remain re-exported in `db/__init__.py`.
+- **Test Naming:** Add new tests under `tests/test_<feature>.py`. Do not create `test_phase*.py` files or place test files in the root directory.
 
 ---
 
-## Model Checksums
-- **YuNet**: `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`
-- **SFace**: `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79`
+## Verification Checklist Before Finishing Any Task
 
-Every download URL (primary and fallback) must carry identical SHA256 verification and fail loudly on missing or corrupted files.
-
----
-
-## Intake Guidelines
-1. **HEIC Handling**: Convert via native macOS `sips` or fail loudly. **Never silently skip**.
-2. **Orientation Tag 6**: OpenCV 5.0 `cv2.imread(..., IMREAD_COLOR)` auto-rotates EXIF orientation 6 images. If decoded unrotated, manual clockwise rotation must be applied. Single-person intake requires exactly 1 detected face.
-3. **Phase Boundary**: `intake.py` does not write to the `students` table — enrollment belongs to Phase 3.
+1. Run `pytest` and ensure all unit and integration tests pass.
+2. Run `ruff check .` (if installed) to verify there are no unused imports or lint errors.
+3. Run `git status --short` to confirm no `.db`, `.onnx`, `.enc`, `.env`, or `config.yaml` files are untracked or staged.

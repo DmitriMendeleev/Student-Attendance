@@ -696,7 +696,7 @@ def main():
     db.init_db(args.db_path)
 
     if args.sanity_check:
-        from sanity_check_gallery import check_gallery_sanity
+        from scripts.sanity_check_gallery import check_gallery_sanity
         passed, _, _, _ = check_gallery_sanity(db_path=args.db_path, verbose=True)
         if not passed:
             sys.exit(1)

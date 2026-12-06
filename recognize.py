@@ -118,32 +118,41 @@ class RecognitionEngine:
 
         conn = db.get_connection(self.db_path)
         try:
+            has_consents = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='student_consents';").fetchone()
+            consent_filter = """
+                AND s.roll_no NOT IN (
+                    SELECT student_id FROM student_consents
+                    WHERE id IN (SELECT MAX(id) FROM student_consents GROUP BY student_id)
+                      AND status IN ('WITHDRAWN', 'REFUSED', 'REVOKED')
+                )
+            """ if has_consents else ""
+
             if course_id is not None:
                 # When course_id is specified, strictly restrict to cohort
-                query = """
+                query = f"""
                     SELECT fe.id, fe.student_id, fe.embedding, s.roll_no, s.name
                     FROM face_embeddings fe
                     JOIN students s ON fe.student_id = s.student_ref_id
                     JOIN course_enrollments ce ON s.student_ref_id = ce.student_id
-                    WHERE ce.course_id = ? AND fe.is_primary = 1
+                    WHERE ce.course_id = ? AND fe.is_primary = 1 {consent_filter}
                     ORDER BY fe.id ASC;
                 """
                 rows = conn.execute(query, (course_id,)).fetchall()
                 if len(rows) == 0:
-                    query = """
+                    query = f"""
                         SELECT fe.id, fe.student_id, fe.embedding, s.roll_no, s.name
                         FROM face_embeddings fe
                         JOIN students s ON fe.student_id = s.student_ref_id
-                        WHERE fe.is_primary = 1
+                        WHERE fe.is_primary = 1 {consent_filter}
                         ORDER BY fe.id ASC;
                     """
                     rows = conn.execute(query).fetchall()
             else:
-                query = """
+                query = f"""
                     SELECT fe.id, fe.student_id, fe.embedding, s.roll_no, s.name
                     FROM face_embeddings fe
                     JOIN students s ON fe.student_id = s.student_ref_id
-                    WHERE fe.is_primary = 1
+                    WHERE fe.is_primary = 1 {consent_filter}
                     ORDER BY fe.id ASC;
                 """
                 rows = conn.execute(query).fetchall()
