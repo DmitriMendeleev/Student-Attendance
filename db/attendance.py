@@ -6,6 +6,7 @@ import io
 import csv
 import sqlite3
 from .connection import get_connection
+from .students import get_student
 
 def record_attendance_sticky(
     session_id: int,
