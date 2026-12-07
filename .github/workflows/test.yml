@@ -31,8 +31,12 @@ jobs:
           pip install -r requirements.txt
           if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
 
-      - name: Configure environment
-        run: cp -n config.example.yaml config.yaml || true
+      - name: Configure environment & seed synthetic demo DB
+        run: |
+          cp -n config.example.yaml config.yaml || true
+          python -c "import yaml; cfg=yaml.safe_load(open('config.yaml')); cfg.setdefault('dashboard', {})['password']='admin'; cfg['dashboard'].pop('password_hash', None); yaml.safe_dump(cfg, open('config.yaml', 'w'))"
+          python -m migrations.runner
+          python scripts/synthetic_data.py
 
       - name: Cache ONNX models
         uses: actions/cache@v4
