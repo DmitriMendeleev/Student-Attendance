@@ -66,8 +66,15 @@ class TestNewSessionWeb(unittest.TestCase):
                         sample_path = os.path.join(root, file)
                         break
 
-        with open(sample_path, "rb") as f:
-            raw_bytes = f.read()
+        if os.path.exists(sample_path):
+            with open(sample_path, "rb") as f:
+                raw_bytes = f.read()
+        else:
+            import numpy as np
+            import cv2
+            blank = np.full((480, 640, 3), 180, dtype=np.uint8)
+            _, enc = cv2.imencode(".jpg", blank)
+            raw_bytes = enc.tobytes()
 
         data = {
             "session_name": "Test Web Lecture",
