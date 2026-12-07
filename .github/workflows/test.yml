@@ -50,6 +50,7 @@ jobs:
 
       - name: Seed synthetic demo DB
         run: |
+          python -c "import db; db.init_db('attendance.db')"
           python -m migrations.runner
           python scripts/synthetic_data.py
 
