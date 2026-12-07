@@ -599,7 +599,7 @@ def process_batch(
                     if r_no in session_present_students:
                         print(f"        [INTER-PHOTO SUPPRESSION] Suppressed low-confidence review for '{r_no}' (already confirmed PRESENT)")
                         continue
-                    print(f"    [?] Face #{cand['face_idx']} ({name} - {r_no}): Low confidence {conf:.4f} < θ ({engine.threshold:.4f}) -> needs_review ('low_confidence')")
+                    print(f"    [?] Face #{cand['face_idx']} ({name} - {r_no}): Low confidence {conf:.4f} < θ ({engine.threshold:.4f}) -> needs_review ('UNIDENTIFIED_VISITOR')")
                     rev_id, inserted = db.insert_needs_review(
                         session_id=session_id,
                         source_photo_path=img_path,
@@ -608,7 +608,7 @@ def process_batch(
                         candidate_student_ref_id=ref_id,
                         confidence=conf,
                         margin=margin,
-                        reason="low_confidence",
+                        reason="UNIDENTIFIED_VISITOR",
                         db_path=db_path,
                     )
                     if not inserted:
@@ -622,7 +622,7 @@ def process_batch(
                         "margin": margin,
                         "cleared_margin": False,
                         "status": "NEEDS_REVIEW",
-                        "reason": "low_confidence",
+                        "reason": "UNIDENTIFIED_VISITOR",
                     })
 
                 elif margin < engine.margin_threshold:

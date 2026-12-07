@@ -13,14 +13,13 @@ from flask import (
     session,
     redirect,
     url_for,
-    render_template_string,
+    render_template,
     jsonify,
     flash,
     abort,
 )
 from werkzeug.security import check_password_hash
 from dashboard.state import APP_CONFIG
-from dashboard.components.styles import BASE_CSS
 
 
 # -----------------------------------------------------------------------------
@@ -92,41 +91,6 @@ def login_required(view):
 
 
 
-LOGIN_HTML = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>Login | Face Attendance Dashboard</title>
-  <style>{{ css|safe }}</style>
-</head>
-<body style="align-items: center; justify-content: center;">
-  <div class="card" style="width: 100%; max-width: 400px; padding: 2rem;">
-    <div style="text-align: center; margin-bottom: 1.5rem;">
-      <h1 class="header-title" style="justify-content: center; font-size: 1.5rem;">Face Attendance</h1>
-      <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 0.25rem;">Professor / Admin Login</p>
-    </div>
-
-    {% if error %}
-    <div class="flash-msg flash-error" id="login-error">{{ error }}</div>
-    {% endif %}
-
-    <form method="POST" action="/login" id="login-form">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <input type="hidden" name="next" value="{{ next_url }}">
-      <div class="form-group">
-        <label class="form-label" for="password">System Password</label>
-        <input type="password" id="password" name="password" class="form-control" placeholder="Enter password from config.yaml" required autofocus>
-      </div>
-      <button type="submit" id="login-btn" class="btn btn-primary" style="width: 100%; margin-top: 0.5rem;">Sign In</button>
-    </form>
-  </div>
-</body>
-</html>
-"""
-
-
-
 def register_auth_routes(app):
     @app.route("/login", methods=["GET", "POST"])
     def login():
@@ -140,7 +104,7 @@ def register_auth_routes(app):
             if len(attempts) >= MAX_FAILED_LOGINS:
                 wait_time = int(LOCKOUT_WINDOW_SECONDS - (now - attempts[0]))
                 err = f"Too many failed login attempts. Temporarily locked out for {max(1, wait_time)} seconds."
-                return render_template_string(LOGIN_HTML, css=BASE_CSS, error=err, next_url=""), 429
+                return render_template("login.html", error=err, next_url=""), 429
 
             entered_pass = request.form.get("password", "")
             next_url = request.form.get("next") or url_for("sessions_list")
@@ -152,10 +116,10 @@ def register_auth_routes(app):
             LOGIN_ATTEMPTS[ip].append(now)
             rem = MAX_FAILED_LOGINS - len(LOGIN_ATTEMPTS[ip])
             err = f"Invalid password. ({rem} attempt{'s' if rem != 1 else ''} remaining before lockout)"
-            return render_template_string(LOGIN_HTML, css=BASE_CSS, error=err, next_url=next_url), 401
+            return render_template("login.html", error=err, next_url=next_url), 401
 
         next_url = request.args.get("next", "")
-        return render_template_string(LOGIN_HTML, css=BASE_CSS, error=None, next_url=next_url)
+        return render_template("login.html", error=None, next_url=next_url)
 
 
 

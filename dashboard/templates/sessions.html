@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% from "macros/icons.html" import icon %}
+{% set active_nav = 'sessions' %}
+
+{% block title %}Attendance Sessions | Face Attendance{% endblock %}
+
+{% block content %}
+<div style="display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 0.75rem;">
+  <div>
+    <h1 style="font-size: 1.5rem; font-weight: 700;">Attendance Sessions</h1>
+    <p style="color: var(--text-secondary); font-size: 0.875rem; margin-top: 0.2rem;">
+      Select a session to review attendance records, inspect borderline faces, or export CSV.
+    </p>
+  </div>
+  <a href="/session/new" class="btn btn-primary">
+    {{ icon('camera', 15) }}
+    <span>New Session</span>
+  </a>
+</div>
+
+{% if sessions %}
+<div class="card" style="padding: 0; overflow: hidden;">
+  <div class="table-wrap" style="border: none; border-radius: 0;">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Session</th>
+          <th>Date</th>
+          <th>Present</th>
+          <th>Pending Review</th>
+          <th>Created</th>
+          <th style="text-align: right;">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in sessions %}
+        {% set total_seen = (s.present_count or 0) + (s.review_count or 0) %}
+        {% set pct_present = ((s.present_count or 0) * 100 / total_seen) if total_seen > 0 else 0 %}
+        {% set pct_review = ((s.review_count or 0) * 100 / total_seen) if total_seen > 0 else 0 %}
+        <tr data-command-item data-label="{{ s.session_name }} ({{ s.session_date }})" data-href="/session/{{ s.id }}">
+          <td>
+            <a href="/session/{{ s.id }}" style="font-weight: 600; color: var(--text-primary);">
+              {{ s.session_name }}
+            </a>
+            <div class="segbar" style="margin-top: 0.4rem; max-width: 180px;">
+              <div class="segbar-present" style="width: {{ pct_present }}%;"></div>
+              <div class="segbar-review" style="width: {{ pct_review }}%;"></div>
+            </div>
+          </td>
+          <td class="tabular-nums" style="color: var(--text-secondary);">{{ s.session_date }}</td>
+          <td><span class="badge badge-present tabular-nums">{{ s.present_count }} Present</span></td>
+          <td>
+            {% if s.review_count > 0 %}
+              <span class="badge badge-review tabular-nums">{{ s.review_count }} Pending</span>
+            {% else %}
+              <span class="badge badge-present">Clear</span>
+            {% endif %}
+          </td>
+          <td class="tabular-nums" style="color: var(--text-muted); font-size: 0.8rem;">{{ s.created_at }}</td>
+          <td style="text-align: right; white-space: nowrap;">
+            <div style="display: inline-flex; gap: 0.4rem;">
+              <a href="/session/{{ s.id }}" class="btn btn-sm">
+                <span>Sheet</span>
+                {{ icon('chevron-right', 14) }}
+              </a>
+              {% if s.review_count > 0 %}
+                <a href="/session/{{ s.id }}/review" class="btn btn-interactive btn-sm">
+                  {{ icon('eye', 14) }}
+                  <span>Review ({{ s.review_count }})</span>
+                </a>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% else %}
+<div class="empty-state">
+  <h3 style="color: var(--text-primary); margin-bottom: 0.4rem;">No Attendance Sessions Found</h3>
+  <p style="font-size: 0.875rem; margin-bottom: 1rem;">Upload classroom photos to start your first automated attendance session.</p>
+  <a href="/session/new" class="btn btn-primary">
+    {{ icon('upload', 15) }}
+    <span>Create New Session</span>
+  </a>
+</div>
+{% endif %}
+{% endblock %}

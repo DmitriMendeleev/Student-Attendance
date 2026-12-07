@@ -1,0 +1,58 @@
+{% from "macros/icons.html" import icon_shield, icon_calendar, icon_plus, icon_users, icon_logout %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <title>{% block title %}Face Attendance Dashboard{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  {% block head_extra %}{% endblock %}
+</head>
+<body>
+  {% block nav %}
+  <header class="topbar">
+    <a href="/sessions" class="topbar-brand">
+      {{ icon_shield(16) }}
+      <span>Attendance</span>
+    </a>
+    <nav class="topbar-nav" aria-label="Primary">
+      <a href="/sessions" class="nav-link {% if active_nav == 'sessions' %}active{% endif %}">
+        {{ icon_calendar(15) }}
+        <span>Sessions</span>
+      </a>
+      <a href="/session/new" class="nav-link {% if active_nav == 'new_session' %}active{% endif %}">
+        {{ icon_plus(15) }}
+        <span>New Session</span>
+      </a>
+      <a href="/enroll" class="nav-link {% if active_nav == 'enroll' %}active{% endif %}">
+        {{ icon_users(15) }}
+        <span>Enroll</span>
+      </a>
+      <a href="/logout" class="nav-link">
+        {{ icon_logout(15) }}
+        <span>Logout</span>
+      </a>
+    </nav>
+  </header>
+  {% endblock %}
+
+  <main class="container">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <div class="flash-list">
+          {% for cat, msg in messages %}
+            <div class="flash flash-{{ 'success' if cat == 'success' else 'error' }}">{{ msg }}</div>
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endwith %}
+
+    {% block content %}{% endblock %}
+  </main>
+
+  <div id="toast-container" aria-live="polite"></div>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

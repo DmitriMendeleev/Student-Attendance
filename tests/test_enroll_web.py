@@ -114,8 +114,8 @@ class TestWebEnrollment(unittest.TestCase):
             self.assertIn("name=\"name\"", html)
             self.assertIn("id=\"photo-input\"", html)
             self.assertIn("id=\"webcam-video\"", html)
-            self.assertIn("Auto 5-Burst Sequence", html)
-            self.assertIn("Automated Quality Gates Enforced", html)
+            self.assertIn("Live Webcam Capture", html)
+            self.assertIn("Automated Quality Gates", html)
             self.assertIn("Student Gallery", html)
 
     def test_03_post_enroll_missing_inputs(self):

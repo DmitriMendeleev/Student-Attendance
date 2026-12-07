@@ -1,0 +1,392 @@
+{% extends "base.html" %}
+{% from "macros/icons.html" import icon %}
+{% set active_nav = 'sessions' %}
+
+{% block title %}Review Queue: {{ session.session_name }} | Face Attendance{% endblock %}
+
+{% block content %}
+<!-- Header -->
+<div style="display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 0.75rem;">
+  <div>
+    <div style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 0.25rem;">
+      <a href="/sessions" style="color: var(--text-secondary);">Sessions</a>
+      <span>/</span>
+      <a href="/session/{{ session.id }}" style="color: var(--text-secondary);">#{{ session.id }}</a>
+      <span>/</span>
+      <span>Review Queue</span>
+    </div>
+    <h1 style="font-size: 1.5rem; font-weight: 700;">Review Contact Sheet</h1>
+    <p style="color: var(--text-secondary); font-size: 0.85rem; margin-top: 0.2rem;">
+      {{ session.session_name }} &bull; <span class="tabular-nums">{{ session.session_date }}</span>
+    </p>
+  </div>
+  <div style="display: inline-flex; gap: 0.5rem; align-items: center;">
+    <span class="badge badge-review tabular-nums" id="pending-count-badge">{{ items|length }} Pending</span>
+    <a href="/session/{{ session.id }}" class="btn">
+      <span>Attendance Sheet</span>
+      {{ icon('chevron-right', 14) }}
+    </a>
+  </div>
+</div>
+
+<!-- Segmented Queue Filter & Keyboard Hint Bar -->
+<div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 1.25rem; flex-wrap: wrap;">
+  <div class="segmented-control" id="review-filter-control">
+    <div class="seg-indicator" id="review-seg-indicator"></div>
+    <button type="button" class="active" data-filter="all" onclick="setReviewFilter('all', this)">
+      All Pending (<span id="cnt-all" class="tabular-nums">{{ items|length }}</span>)
+    </button>
+    <button type="button" data-filter="ambiguous" onclick="setReviewFilter('ambiguous', this)">
+      Ambiguous Matches (<span id="cnt-ambiguous" class="tabular-nums">0</span>)
+    </button>
+    <button type="button" data-filter="visitor" onclick="setReviewFilter('visitor', this)">
+      Unidentified Visitors (<span id="cnt-visitor" class="tabular-nums">0</span>)
+    </button>
+  </div>
+
+  <div style="display: inline-flex; gap: 0.5rem; align-items: center; font-size: 0.75rem; color: var(--text-muted); flex-wrap: wrap;">
+    <span><kbd>J</kbd>/<kbd>K</kbd> Navigate</span>
+    <span><kbd>A</kbd> Assign</span>
+    <span><kbd>R</kbd> Reject</span>
+    <span><kbd>D</kbd> Defer</span>
+    <span><kbd>Z</kbd> Undo</span>
+  </div>
+</div>
+
+<!-- Pending Review Cards -->
+{% if items %}
+<div id="pending-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 1rem; margin-bottom: 2rem;">
+  {% for item in items %}
+  {% set is_visitor = (item.confidence is not none and item.confidence < 0.50) or (item.reason == 'UNIDENTIFIED_VISITOR') %}
+  <div class="card review-card {% if loop.first %}is-focused{% endif %}"
+       id="review-card-{{ item.id }}"
+       data-review-id="{{ item.id }}"
+       data-kind="{{ 'visitor' if is_visitor else 'ambiguous' }}"
+       tabindex="0"
+       onclick="focusCard(this)"
+       style="display: flex; flex-direction: column; gap: 0.85rem;">
+
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem;">
+      <span class="badge {{ 'badge-visitor' if is_visitor else 'badge-review' }}">
+        {{ item.reason or 'NEEDS_REVIEW' }}
+      </span>
+      <a href="/photo/{{ item.id }}" target="_blank" class="btn btn-ghost btn-sm">
+        {{ icon('eye', 13) }}
+        <span>Full Photo</span>
+      </a>
+    </div>
+
+    <div style="display: flex; gap: 0.85rem; align-items: flex-start;">
+      <div class="face-grid-item"
+           style="width: 88px; height: 88px; flex-shrink: 0; cursor: pointer;"
+           data-inspect-src="/review/{{ item.id }}/chip"
+           onclick="event.stopPropagation(); openInspector('/review/{{ item.id }}/chip', 'Review #{{ item.id }}')">
+        <img src="/review/{{ item.id }}/chip" alt="Flagged Face Crop" id="crop-img-{{ item.id }}">
+      </div>
+
+      <div style="font-size: 0.82rem; line-height: 1.5; min-width: 0; flex: 1;">
+        {% if is_visitor %}
+          <div style="font-weight: 600; color: var(--status-review); display: flex; align-items: center; gap: 0.35rem;">
+            {{ icon('user-question', 15) }}
+            <span>Unidentified Face (Probable Visitor)</span>
+          </div>
+          {% if item.candidate_roll_no %}
+          <div style="font-size: 0.76rem; color: var(--text-muted); margin-top: 0.15rem;">
+            Nearest Enrolled Resemblance: {{ item.candidate_roll_no }} &mdash; {{ item.candidate_name or "Unknown" }} (<span class="confidence tabular-nums">{{ "%.4f"|format(item.confidence) }}</span>)
+          </div>
+          {% endif %}
+        {% else %}
+          <div style="font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 0.35rem;">
+            {{ icon('user-check', 15) }}
+            <span>
+              {% if item.candidate_roll_no %}
+                {{ item.candidate_roll_no }} ({{ item.candidate_name or "Unknown" }})
+              {% else %}
+                None detected
+              {% endif %}
+            </span>
+          </div>
+        {% endif %}
+
+        <div style="margin-top: 0.35rem; color: var(--text-secondary); font-size: 0.78rem;">
+          <span>Similarity: <code class="confidence tabular-nums">{{ "%.4f"|format(item.confidence or 0.0) }}</code></span>
+          &bull;
+          <span>Margin: <code class="margin tabular-nums">{{ "%.4f"|format(item.margin or 0.0) }}</code></span>
+        </div>
+        <div style="color: var(--text-muted); font-size: 0.74rem; font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+          {{ item.source_photo_name }} [{{ item.face_x }},{{ item.face_y }},{{ item.face_w }}x{{ item.face_h }}]
+        </div>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 0.45rem;">
+      <div style="display: flex; gap: 0.4rem;">
+        <select class="select"
+                id="select-roll-{{ item.id }}"
+                onclick="event.stopPropagation()"
+                {% if is_visitor %}onchange="document.getElementById('btn-assign-{{ item.id }}').disabled = !this.value;"{% endif %}>
+          {% if is_visitor %}
+            <option value="" selected disabled>-- Select Student if Enrolled --</option>
+            {% for s in students %}
+              <option value="{{ s.roll_no }}">{{ s.roll_no }} - {{ s.name }}</option>
+            {% endfor %}
+          {% else %}
+            <option value="" disabled {% if not item.candidate_roll_no %}selected{% endif %}>Select Student...</option>
+            {% for s in students %}
+              <option value="{{ s.roll_no }}" {% if s.roll_no == item.candidate_roll_no %}selected{% endif %}>
+                {{ s.roll_no }} - {{ s.name }}
+              </option>
+            {% endfor %}
+          {% endif %}
+        </select>
+        <button type="button"
+                class="btn btn-primary btn-sm"
+                id="btn-assign-{{ item.id }}"
+                {% if is_visitor %}disabled{% endif %}
+                onclick="event.stopPropagation(); submitReviewAction('{{ item.id }}', 'assign', '{{ session.id }}')">
+          {{ icon('check', 13) }}
+          <span>Assign</span>
+          <kbd>A</kbd>
+        </button>
+      </div>
+
+      <div style="display: flex; gap: 0.4rem;">
+        <button type="button"
+                class="btn {{ 'btn-primary' if is_visitor else 'btn-danger' }} btn-sm"
+                style="flex: 1;"
+                id="btn-reject-{{ item.id }}"
+                onclick="event.stopPropagation(); submitReviewAction('{{ item.id }}', 'reject', '{{ session.id }}')">
+          {{ icon('user-x', 13) }}
+          <span>{{ 'Reject as Visitor' if is_visitor else 'Reject' }}</span>
+          <kbd>R</kbd>
+        </button>
+        <button type="button"
+                class="btn btn-ghost btn-sm"
+                style="flex: 1;"
+                id="btn-defer-{{ item.id }}"
+                onclick="event.stopPropagation(); submitReviewAction('{{ item.id }}', 'defer', '{{ session.id }}')">
+          <span>Defer</span>
+          <kbd>D</kbd>
+        </button>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty-state" id="no-pending-box" style="margin-bottom: 2rem;">
+  <h3 style="color: var(--status-present); margin-bottom: 0.4rem;">No Pending Reviews</h3>
+  <p style="font-size: 0.875rem;">All flagged faces for this session have been resolved or accepted.</p>
+</div>
+{% endif %}
+
+<!-- Manually Approved Faces -->
+<div class="card" id="approved-section" style="margin-top: 1.5rem;">
+  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.9rem;">
+    <h2 style="font-size: 1rem; font-weight: 600; display: flex; align-items: center; gap: 0.4rem;">
+      {{ icon('user-check', 16) }}
+      <span>Manually Approved Faces</span>
+    </h2>
+    <span class="badge badge-present tabular-nums" id="approved-count-badge">{{ approved_items|length }} Approved</span>
+  </div>
+
+  <div id="approved-faces-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 0.75rem;">
+    {% for app_item in approved_items %}
+    <div class="surface-elevated" id="approved-card-{{ app_item.id }}" style="display: flex; gap: 0.65rem; align-items: center; padding: 0.65rem;">
+      <img src="/review/{{ app_item.id }}/chip" alt="Approved Face" style="width: 48px; height: 48px; border-radius: var(--radius-sm); object-fit: cover; border: 1px solid var(--border-subtle); cursor: pointer;" onclick="openInspector('/review/{{ app_item.id }}/chip', '{{ app_item.resolved_roll_no }}')">
+      <div style="flex: 1; min-width: 0;">
+        <div style="font-weight: 600; font-size: 0.82rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+          {{ app_item.resolved_name or app_item.resolved_roll_no }}
+        </div>
+        <div class="roll-no" style="font-size: 0.75rem; color: var(--text-muted);">{{ app_item.resolved_roll_no }}</div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="undoApproval('{{ app_item.id }}')">
+        {{ icon('undo', 13) }}
+        <span>Undo Approval</span>
+      </button>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+
+<!-- Native Face Inspector Dialog -->
+<dialog id="face-inspector">
+  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+    <h3 id="inspector-title" style="font-size: 0.95rem; font-weight: 600;">Face Inspector</h3>
+    <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('face-inspector').close()">
+      {{ icon('x', 14) }}
+    </button>
+  </div>
+  <img id="inspector-img" src="" alt="Face Crop" style="width: 100%; border-radius: var(--radius-md); border: 1px solid var(--border-subtle);">
+</dialog>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  let activeFilter = "all";
+  let lastApprovedId = null;
+
+  function withViewTransition(fn) {
+    if (document.startViewTransition) {
+      document.startViewTransition(fn);
+    } else {
+      fn();
+    }
+  }
+
+  function updateCounts() {
+    const cards = Array.from(document.querySelectorAll(".review-card"));
+    const amb = cards.filter(c => c.getAttribute("data-kind") === "ambiguous").length;
+    const vis = cards.filter(c => c.getAttribute("data-kind") === "visitor").length;
+    const elAll = document.getElementById("cnt-all");
+    const elAmb = document.getElementById("cnt-ambiguous");
+    const elVis = document.getElementById("cnt-visitor");
+    const badge = document.getElementById("pending-count-badge");
+    if (elAll) elAll.textContent = cards.length;
+    if (elAmb) elAmb.textContent = amb;
+    if (elVis) elVis.textContent = vis;
+    if (badge) badge.textContent = cards.length + " Pending";
+  }
+
+  function updateSegIndicator(btn) {
+    const ind = document.getElementById("review-seg-indicator");
+    if (!ind || !btn) return;
+    ind.style.width = btn.offsetWidth + "px";
+    ind.style.transform = "translateX(" + (btn.offsetLeft - 3) + "px)";
+  }
+
+  function setReviewFilter(filterVal, btn) {
+    activeFilter = filterVal;
+    document.querySelectorAll("#review-filter-control button").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    updateSegIndicator(btn);
+    withViewTransition(() => {
+      document.querySelectorAll(".review-card").forEach(card => {
+        const kind = card.getAttribute("data-kind");
+        card.style.display = (filterVal === "all" || kind === filterVal) ? "" : "none";
+      });
+    });
+  }
+
+  function focusCard(card) {
+    document.querySelectorAll(".review-card.is-focused").forEach(c => {
+      c.classList.remove("is-focused");
+      c.style.borderColor = "";
+    });
+    if (card) {
+      card.classList.add("is-focused");
+      card.style.borderColor = "var(--accent-interactive)";
+    }
+  }
+
+  function openInspector(src, title) {
+    const dlg = document.getElementById("face-inspector");
+    document.getElementById("inspector-img").src = src;
+    document.getElementById("inspector-title").textContent = title || "Face Inspector";
+    dlg.showModal();
+  }
+
+  async function submitReviewAction(reviewId, action, sessionId) {
+    const card = document.getElementById("review-card-" + reviewId);
+    const select = document.getElementById("select-roll-" + reviewId);
+    const rollNo = select ? select.value : "";
+
+    if (action === "assign" && !rollNo) {
+      window.AppUI.showToast("Select a student before assigning.", "error");
+      return;
+    }
+
+    try {
+      const data = await window.AppUI.postJson("/review/" + reviewId + "/resolve", {
+        action: action,
+        roll_no: rollNo,
+        reason: ""
+      });
+
+      withViewTransition(() => {
+        if (card) card.remove();
+        if (action === "assign") {
+          lastApprovedId = reviewId;
+          const grid = document.getElementById("approved-faces-grid");
+          if (grid) {
+            const el = document.createElement("div");
+            el.className = "surface-elevated";
+            el.id = "approved-card-" + reviewId;
+            el.style.cssText = "display: flex; gap: 0.65rem; align-items: center; padding: 0.65rem;";
+            el.innerHTML =
+              '<img src="/review/' + reviewId + '/chip" alt="Approved Face" style="width: 48px; height: 48px; border-radius: var(--radius-sm); object-fit: cover; border: 1px solid var(--border-subtle);">' +
+              '<div style="flex: 1; min-width: 0;">' +
+              '<div style="font-weight: 600; font-size: 0.82rem;">' + (data.student_name || rollNo) + '</div>' +
+              '<div class="roll-no" style="font-size: 0.75rem; color: var(--text-muted);">' + rollNo + '</div>' +
+              '</div>' +
+              '<button type="button" class="btn btn-ghost btn-sm" onclick="undoApproval(\'' + reviewId + '\')">Undo Approval</button>';
+            grid.prepend(el);
+          }
+        }
+        updateCounts();
+        const nextCard = document.querySelector(".review-card:not([style*='display: none'])");
+        if (nextCard) focusCard(nextCard);
+      });
+
+      window.AppUI.showToast(data.message || ("Review #" + reviewId + " " + action + "ed."), "success");
+    } catch (err) {
+      window.AppUI.showToast(err.message, "error");
+    }
+  }
+
+  async function undoApproval(reviewId) {
+    try {
+      const data = await window.AppUI.postJson("/review/" + reviewId + "/unassign", {});
+      withViewTransition(() => {
+        const card = document.getElementById("approved-card-" + reviewId);
+        if (card) card.remove();
+      });
+      window.AppUI.showToast(data.message || "Approval undone.", "success");
+      setTimeout(() => window.location.reload(), 500);
+    } catch (err) {
+      window.AppUI.showToast(err.message, "error");
+    }
+  }
+
+  window.addEventListener("DOMContentLoaded", () => {
+    updateCounts();
+    const activeBtn = document.querySelector("#review-filter-control button.active");
+    if (activeBtn) updateSegIndicator(activeBtn);
+    const first = document.querySelector(".review-card");
+    if (first) focusCard(first);
+  });
+
+  document.addEventListener("keydown", e => {
+    if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+    const cards = Array.from(document.querySelectorAll(".review-card")).filter(c => c.style.display !== "none");
+    if (cards.length === 0 && e.key.toLowerCase() !== "z") return;
+
+    const current = document.querySelector(".review-card.is-focused") || cards[0];
+    const idx = cards.indexOf(current);
+    const revId = current ? current.getAttribute("data-review-id") : null;
+
+    if (e.key === "ArrowRight" || e.key.toLowerCase() === "j") {
+      e.preventDefault();
+      focusCard(cards[(idx + 1) % cards.length]);
+    } else if (e.key === "ArrowLeft" || e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      focusCard(cards[(idx - 1 + cards.length) % cards.length]);
+    } else if (e.key.toLowerCase() === "a" && revId) {
+      e.preventDefault();
+      const btn = document.getElementById("btn-assign-" + revId);
+      if (btn && !btn.disabled) btn.click();
+    } else if (e.key.toLowerCase() === "r" && revId) {
+      e.preventDefault();
+      const btn = document.getElementById("btn-reject-" + revId);
+      if (btn) btn.click();
+    } else if (e.key.toLowerCase() === "d" && revId) {
+      e.preventDefault();
+      const btn = document.getElementById("btn-defer-" + revId);
+      if (btn) btn.click();
+    } else if (e.key.toLowerCase() === "z" && lastApprovedId) {
+      e.preventDefault();
+      undoApproval(lastApprovedId);
+    }
+  });
+</script>
+{% endblock %}

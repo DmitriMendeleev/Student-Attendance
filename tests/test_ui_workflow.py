@@ -87,9 +87,9 @@ class TestUIWorkflow(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             html = resp.get_data(as_text=True)
 
-            # 1. Live Attendance Summary Banner
-            self.assertIn('id="live-attendance-banner"', html)
-            self.assertIn("Live Attendance Summary:", html)
+            # 1. KPI Metric Cards & Segbar
+            self.assertIn('id="metric-present"', html)
+            self.assertIn('class="segbar"', html)
 
             # 2. Three KPI Metric Cards
             self.assertIn('id="kpi-present"', html)
@@ -101,7 +101,7 @@ class TestUIWorkflow(unittest.TestCase):
 
             # 3. Zero-Candidate card grid with biometric thumbnails
             self.assertIn("Zero-Candidate Enrolled Students", html)
-            self.assertIn('class="zero-candidate-grid"', html)
+            self.assertIn('class="face-grid"', html)
             self.assertIn("/student/", html)
             self.assertIn("/thumbnail", html)
 
@@ -320,7 +320,7 @@ class TestUIWorkflow(unittest.TestCase):
             self.assertEqual(resp_sheet.status_code, 200)
             sheet_html = resp_sheet.get_data(as_text=True)
             self.assertIn("Manually Approved Faces", sheet_html)
-            self.assertIn("✓ Approved", sheet_html)
+            self.assertIn("Approved", sheet_html)
             self.assertIn(f"/review/{rev_id}/chip", sheet_html)
 
             # Check review contact sheet HTML has Manually Approved Faces section
@@ -578,6 +578,40 @@ class TestUIWorkflow(unittest.TestCase):
                     self.assertEqual(parts[3], "AUTO")
                     self.assertEqual(parts[4], "0.8800")
             self.assertTrue(found_auto)
+
+    def test_11_unidentified_visitor_review_card_rendering(self):
+        """Faces with confidence < 0.50 render UNIDENTIFIED_VISITOR badge and unselected placeholder option."""
+        with app.test_client() as client:
+            with client.session_transaction() as sess:
+                sess["logged_in"] = True
+            sess_id = db.create_session("Visitor Test Session", "2026-12-07", db_path=self.test_db_path)
+
+            conn = db.get_connection(self.test_db_path)
+            st = conn.execute("SELECT roll_no, name, student_ref_id FROM students ORDER BY roll_no ASC LIMIT 1;").fetchone()
+            conn.close()
+
+            rev_id, _ = db.insert_needs_review(
+                session_id=sess_id,
+                source_photo_path="dummy_visitor_photo.jpg",
+                face_box=(10, 20, 60, 60),
+                candidate_roll_no=st["roll_no"],
+                candidate_student_ref_id=st["student_ref_id"],
+                confidence=0.3210,
+                margin=0.0500,
+                reason="UNIDENTIFIED_VISITOR",
+                db_path=self.test_db_path,
+            )
+
+            resp = client.get(f"/session/{sess_id}/review")
+            self.assertEqual(resp.status_code, 200)
+            html = resp.get_data(as_text=True)
+
+            self.assertIn("UNIDENTIFIED_VISITOR", html)
+            self.assertIn("Unidentified Face (Probable Visitor)", html)
+            self.assertIn("Nearest Enrolled Resemblance:", html)
+            self.assertIn("-- Select Student if Enrolled --", html)
+            self.assertIn("Reject as Visitor", html)
+            self.assertIn(f'id="btn-assign-{rev_id}"', html)
 
 
 if __name__ == "__main__":

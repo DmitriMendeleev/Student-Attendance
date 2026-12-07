@@ -69,10 +69,11 @@ python download_models.py
 python -m migrations.runner
 ```
 
-### 5. Run with Synthetic Data (Optional Demo)
-If you do not have classroom images on hand, generate a synthetic dataset to test the pipeline end-to-end:
+### 5. One-Command Demo Setup (Optional)
+If you do not have classroom images on hand, bootstrap `config.yaml`, initialize `attendance.db`, and populate a synthetic demo cohort in one step:
 ```bash
-python scripts/synthetic_data.py
+./setup_demo.sh
+./run_dashboard.sh
 ```
 
 ---
@@ -99,6 +100,16 @@ python process_batch.py data/session_folder --config config.yaml
 ### Launch the Admin & Review Dashboard
 ```bash
 ./run_dashboard.sh
+```
+- **Command Palette:** Press `Cmd+K` (or `Ctrl+K`) to jump between sessions and views.
+- **Review Queue Keyboard Triage:** Use `J`/`K` (or `ArrowRight`/`ArrowLeft`) to navigate cards, `A` to Assign, `R` to Reject, `D` to Defer, and `Z` to Undo the last approval.
+
+### Maintenance & Privacy Scripts
+```bash
+python scripts/sanity_check_gallery.py
+python scripts/set_admin_password.py
+python scripts/cleanup_retention.py
+python scripts/backup_encrypted.py
 ```
 
 ### Calibrate Thresholds & Evaluate

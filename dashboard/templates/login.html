@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% from "macros/icons.html" import icon %}
+
+{% block title %}Admin Login | Face Attendance{% endblock %}
+
+{% block nav %}{% endblock %}
+
+{% block content %}
+<div style="min-height: 75vh; display: flex; align-items: center; justify-content: center;">
+  <div class="card" style="width: 100%; max-width: 380px;">
+    <div style="display: flex; align-items: center; gap: 0.55rem; margin-bottom: 0.4rem;">
+      {{ icon('shield-check', 18) }}
+      <h1 style="font-size: 1.25rem; font-weight: 700;">Face Attendance</h1>
+    </div>
+    <p style="color: var(--text-secondary); font-size: 0.85rem; margin-bottom: 1.25rem;">
+      Offline Admin &amp; Review Dashboard
+    </p>
+
+    {% if error %}
+      <div class="flash flash-error" style="margin-bottom: 1rem;">{{ error }}</div>
+    {% endif %}
+
+    <form method="POST" action="/login">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="next" value="{{ next_url or '' }}">
+      <div style="margin-bottom: 1rem;">
+        <label for="password" style="display: block; font-size: 0.8rem; font-weight: 500; color: var(--text-secondary); margin-bottom: 0.35rem;">
+          Admin Password
+        </label>
+        <input type="password" id="password" name="password" class="input" required autofocus autocomplete="current-password">
+      </div>
+      <button type="submit" id="login-btn" class="btn btn-primary" style="width: 100%; padding: 0.55rem;">
+        Sign In
+      </button>
+    </form>
+  </div>
+</div>
+{% endblock %}

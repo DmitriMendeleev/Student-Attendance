@@ -1,0 +1,471 @@
+{% extends "base.html" %}
+{% from "macros/icons.html" import icon %}
+{% set active_nav = 'enroll' %}
+
+{% block title %}Student Enrollment | Face Attendance{% endblock %}
+
+{% block content %}
+<!-- Header -->
+<div style="display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 0.75rem;">
+  <div>
+    <h1 style="font-size: 1.5rem; font-weight: 700;">Student Biometric Enrollment</h1>
+    <p style="color: var(--text-secondary); font-size: 0.85rem; margin-top: 0.2rem;">
+      In-memory YuNet Face Detection + {{ active_recognizer }} {{ embedding_dim }}-d Embedding Extraction &bull; Strictly Offline-First
+    </p>
+  </div>
+  <span class="badge badge-present tabular-nums">
+    Gallery: {{ total_students }} Students ({{ (bio_students if bio_students is defined else total_students) * 5 }} {{ active_recognizer }} Templates)
+  </span>
+</div>
+
+<div id="alert-box" class="flash" style="display: none; margin-bottom: 1.25rem;"></div>
+
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 1.25rem; align-items: start;">
+  <!-- Left Column: Biometric & Opt-Out Enrollment -->
+  <div style="display: flex; flex-direction: column; gap: 1.25rem;">
+    <div class="card">
+      <h2 style="font-size: 1.05rem; font-weight: 600; margin-bottom: 1rem; display: flex; align-items: center; gap: 0.45rem;">
+        {{ icon('user-check', 16) }}
+        <span>Enroll New Student (Biometric)</span>
+      </h2>
+
+      <form id="enroll-form" method="POST" action="/enroll" enctype="multipart/form-data" onsubmit="handleEnrollSubmit(event)">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-bottom: 1rem;">
+          <div>
+            <label for="roll_no" style="display: block; font-size: 0.78rem; color: var(--text-secondary); margin-bottom: 0.3rem;">Roll Number</label>
+            <input type="text" id="roll_no" name="roll_no" class="input roll-no" placeholder="e.g. CS11" required autofocus style="text-transform: uppercase;">
+          </div>
+          <div>
+            <label for="name" style="display: block; font-size: 0.78rem; color: var(--text-secondary); margin-bottom: 0.3rem;">Full Name</label>
+            <input type="text" id="name" name="name" class="input" placeholder="e.g. Ananya Sharma" required>
+          </div>
+        </div>
+
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.5rem;">
+          <div class="segmented-control" id="enroll-mode-control">
+            <div class="seg-indicator" id="enroll-seg-indicator"></div>
+            <button type="button" id="tab-btn-file" class="active" onclick="switchTab('file', this)">
+              {{ icon('upload', 13) }}
+              <span>Batch Photo Upload</span>
+            </button>
+            <button type="button" id="tab-btn-cam" onclick="switchTab('webcam', this)">
+              {{ icon('camera', 13) }}
+              <span>Live Webcam Capture</span>
+            </button>
+          </div>
+          <span id="slot-counter-text" class="badge badge-visitor tabular-nums">0 of 5 captured</span>
+        </div>
+
+        <!-- Panel 1: File Upload -->
+        <div id="panel-file" style="margin-bottom: 1rem;">
+          <div id="dropzone"
+               onclick="document.getElementById('photo-input').click()"
+               style="border: 1px dashed var(--border-strong); border-radius: var(--radius-md); padding: 1.5rem 1rem; text-align: center; cursor: pointer; background: var(--bg-canvas);">
+            <input type="file" id="photo-input" multiple accept="image/*,.heic,.HEIC" style="display: none;" onchange="handleFiles(this.files)">
+            <div style="color: var(--text-secondary); margin-bottom: 0.35rem;">{{ icon('upload', 20) }}</div>
+            <div style="font-weight: 600; font-size: 0.875rem;">Drop 5 photos here or click to browse</div>
+            <div style="font-size: 0.76rem; color: var(--text-muted); margin-top: 0.2rem;">JPG, PNG, WebP, HEIC</div>
+          </div>
+        </div>
+
+        <!-- Panel 2: Live Webcam -->
+        <div id="panel-cam" style="display: none; margin-bottom: 1rem;">
+          <div style="position: relative; border-radius: var(--radius-md); overflow: hidden; background: var(--bg-canvas); border: 1px solid var(--border-subtle); aspect-ratio: 4/3;">
+            <video id="webcam-video" autoplay playsinline muted style="width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1);"></video>
+            <div id="webcam-overlay-msg" style="position: absolute; bottom: 0.5rem; left: 0.5rem; right: 0.5rem; font-size: 0.75rem; color: var(--text-primary); background: rgba(9,9,11,0.75); padding: 0.35rem 0.6rem; border-radius: var(--radius-sm);">
+              Camera inactive. Click Start Camera.
+            </div>
+          </div>
+          <div style="display: flex; gap: 0.45rem; margin-top: 0.5rem;">
+            <button type="button" id="btn-toggle-cam" class="btn btn-sm" onclick="toggleCamera()">Start Camera</button>
+            <button type="button" id="btn-snap-single" class="btn btn-interactive btn-sm" onclick="snapSingle()" disabled>Capture Frame</button>
+          </div>
+          <canvas id="webcam-canvas" style="display: none;"></canvas>
+        </div>
+
+        <!-- 5-Frame Capture Slot Strip -->
+        <div class="face-grid" style="grid-template-columns: repeat(5, 1fr); gap: 0.5rem; margin-bottom: 0.75rem;">
+          {% for i in range(5) %}
+          <div class="face-grid-item" id="slot-card-{{ i }}" onclick="targetSlot({{ i }})" style="cursor: pointer;">
+            <img id="slot-img-{{ i }}" alt="Shot {{ i + 1 }}" style="display: none;">
+            <div id="slot-empty-{{ i }}" style="height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 0.7rem; color: var(--text-muted);">
+              {{ icon('camera', 14) }}
+              <span class="tabular-nums">#{{ i + 1 }}</span>
+            </div>
+            <button type="button" id="slot-del-{{ i }}" onclick="removeSlot({{ i }}, event)"
+                    style="display: none; position: absolute; top: 3px; right: 3px; width: 18px; height: 18px; border-radius: 50%; border: none; background: rgba(9,9,11,0.8); color: var(--text-primary); cursor: pointer; font-size: 11px;">&times;</button>
+          </div>
+          {% endfor %}
+        </div>
+
+        <div class="surface-elevated" style="margin-bottom: 1rem;">
+          <div style="font-size: 0.75rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.4rem; display: flex; align-items: center; gap: 0.35rem;">
+            {{ icon('shield-check', 14) }}
+            <span>Automated Quality Gates</span>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 0.35rem;">
+            <span class="badge badge-visitor">Single Face</span>
+            <span class="badge badge-visitor tabular-nums">Min Width &ge; {{ min_face_px }}px</span>
+            <span class="badge badge-visitor tabular-nums">Blur Var &ge; {{ blur_threshold }}</span>
+            <span class="badge badge-visitor tabular-nums">Consistency &ge; 0.50</span>
+            <span class="badge badge-visitor tabular-nums">{{ embedding_dim }}-d {{ active_recognizer }}</span>
+          </div>
+        </div>
+
+        <button type="submit" id="btn-submit-enroll" class="btn btn-primary" style="width: 100%; padding: 0.6rem;" disabled>
+          Verify Quality &amp; Enroll Student
+        </button>
+      </form>
+    </div>
+
+    <!-- Opt-Out / Non-Biometric Student Registration -->
+    <div class="card">
+      <div style="display: flex; justify-content: space-between; align-items: center; cursor: pointer;" onclick="toggleOptOutCard()">
+        <div>
+          <h2 style="font-size: 1rem; font-weight: 600; display: flex; align-items: center; gap: 0.45rem;">
+            {{ icon('shield-check', 15) }}
+            <span>Non-Biometric Student (DPDP Act Opt-Out)</span>
+          </h2>
+          <p style="color: var(--text-muted); font-size: 0.78rem; margin-top: 0.15rem;">
+            Register without face photos for manual roll call only.
+          </p>
+        </div>
+        {{ icon('chevron-right', 15) }}
+      </div>
+
+      <form id="optout-form" method="POST" action="/enroll/opt_out" style="margin-top: 1rem; display: none;" onsubmit="handleOptOutSubmit(event)">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-bottom: 0.75rem;">
+          <div>
+            <label for="opt_roll_no" style="display: block; font-size: 0.75rem; color: var(--text-secondary); margin-bottom: 0.25rem;">Roll Number</label>
+            <input type="text" id="opt_roll_no" name="roll_no" class="input roll-no" placeholder="e.g. CS99" required style="text-transform: uppercase;">
+          </div>
+          <div>
+            <label for="opt_name" style="display: block; font-size: 0.75rem; color: var(--text-secondary); margin-bottom: 0.25rem;">Full Name</label>
+            <input type="text" id="opt_name" name="name" class="input" placeholder="e.g. Rohan Verma" required>
+          </div>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-bottom: 0.9rem;">
+          <div>
+            <label for="opt_guardian" style="display: block; font-size: 0.75rem; color: var(--text-secondary); margin-bottom: 0.25rem;">Guardian (Optional)</label>
+            <input type="text" id="opt_guardian" name="guardian_name" class="input">
+          </div>
+          <div>
+            <label for="opt_reason" style="display: block; font-size: 0.75rem; color: var(--text-secondary); margin-bottom: 0.25rem;">Reason</label>
+            <input type="text" id="opt_reason" name="reason" class="input" value="Student opted out under DPDP Act 2023">
+          </div>
+        </div>
+        <button type="submit" id="btn-submit-optout" class="btn btn-interactive" style="width: 100%;">
+          Register Non-Biometric Student
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Right Column: Enrolled Student Directory -->
+  <div>
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem; margin-bottom: 1rem;">
+      <div class="card">
+        <div style="font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase;">Total Enrolled</div>
+        <div class="kpi-num tabular-nums" style="font-size: 1.65rem; font-weight: 700; margin-top: 0.2rem;">{{ total_students }}</div>
+      </div>
+      <div class="card">
+        <div style="font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase;">{{ embedding_dim }}-d Templates</div>
+        <div class="kpi-num tabular-nums" style="font-size: 1.65rem; font-weight: 700; color: var(--status-present); margin-top: 0.2rem;">
+          {{ (bio_students if bio_students is defined else total_students) * 5 }}
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="padding: 0; overflow: hidden;">
+      <div style="padding: 1rem 1.25rem; border-bottom: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center; gap: 0.75rem;">
+        <h2 style="font-size: 1rem; font-weight: 600;">Student Gallery</h2>
+        <span class="badge badge-visitor tabular-nums">{{ total_students }} Registered</span>
+      </div>
+      <div style="padding: 0.75rem 1.25rem; border-bottom: 1px solid var(--border-subtle);">
+        <input type="text" id="gallery-search" class="input" placeholder="Search students by roll or name..." oninput="filterGallery()">
+      </div>
+
+      {% if students %}
+      <div class="table-wrap" style="border: none; border-radius: 0; max-height: 520px; overflow-y: auto;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width: 56px;">Photo</th>
+              <th>Student</th>
+              <th>Enrolled</th>
+              <th style="text-align: right;">Action</th>
+            </tr>
+          </thead>
+          <tbody id="gallery-tbody">
+            {% for s in students %}
+            {% set c_stat = consent_map.get(s.roll_no) if consent_map else None %}
+            {% set is_opt = (c_stat in ['WITHDRAWN', 'REFUSED'] or (s.emb_bytes is defined and s.emb_bytes == 0)) %}
+            <tr class="gallery-row" id="student-row-{{ s.roll_no }}">
+              <td>
+                <img src="/student/{{ s.roll_no }}/thumbnail"
+                     alt="{{ s.name }}"
+                     data-inspect-src="/student/{{ s.roll_no }}/thumbnail"
+                     onclick="inspectStudent('/student/{{ s.roll_no }}/thumbnail', '{{ s.roll_no }} - {{ s.name }}')"
+                     style="width: 38px; height: 38px; border-radius: var(--radius-sm); object-fit: cover; border: 1px solid var(--border-subtle); cursor: pointer;">
+              </td>
+              <td>
+                <div style="display: flex; align-items: center; gap: 0.4rem;">
+                  <span class="roll-no" style="font-weight: 600;">{{ s.roll_no }}</span>
+                  {% if is_opt %}
+                    <span class="badge badge-visitor">OPT-OUT</span>
+                  {% else %}
+                    <span class="badge badge-present">BIOMETRIC</span>
+                  {% endif %}
+                </div>
+                <div style="font-size: 0.82rem; color: var(--text-secondary);">{{ s.name }}</div>
+              </td>
+              <td class="tabular-nums" style="font-size: 0.78rem; color: var(--text-muted);">
+                {{ s.created_at[:10] if s.created_at else 'Active' }}
+              </td>
+              <td style="text-align: right; white-space: nowrap;">
+                {% if s.emb_bytes and s.emb_bytes > 0 %}
+                  <form method="POST" action="/student/{{ s.roll_no }}/toggle_consent" style="display: inline; margin-right: 0.25rem;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-ghost btn-sm">
+                      {{ 'Re-Consent' if is_opt else 'Opt-Out' }}
+                    </button>
+                  </form>
+                {% endif %}
+                <form method="POST" action="/student/{{ s.roll_no }}/delete" style="display: inline;" onsubmit="return confirmDelete('{{ s.roll_no }}', '{{ s.name }}');">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <div class="empty-state" style="border: none; border-radius: 0;">
+        <p>No students enrolled yet. Use the form on the left to enroll your first student.</p>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<dialog id="student-inspector">
+  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+    <h3 id="student-inspector-title" style="font-size: 0.95rem; font-weight: 600;">Student Preview</h3>
+    <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('student-inspector').close()">
+      {{ icon('x', 14) }}
+    </button>
+  </div>
+  <img id="student-inspector-img" src="" alt="Student Thumbnail" style="width: 100%; border-radius: var(--radius-md); border: 1px solid var(--border-subtle);">
+</dialog>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const TOTAL_SLOTS = 5;
+  const slots = [null, null, null, null, null];
+  let mediaStream = null;
+  let currentTargetSlot = 0;
+
+  function updateEnrollSeg(btn) {
+    const ind = document.getElementById("enroll-seg-indicator");
+    if (!ind || !btn) return;
+    ind.style.width = btn.offsetWidth + "px";
+    ind.style.transform = "translateX(" + (btn.offsetLeft - 3) + "px)";
+  }
+
+  window.addEventListener("DOMContentLoaded", () => {
+    const activeBtn = document.querySelector("#enroll-mode-control button.active");
+    if (activeBtn) updateEnrollSeg(activeBtn);
+  });
+
+  function switchTab(tab, btn) {
+    document.querySelectorAll("#enroll-mode-control button").forEach(b => b.classList.remove("active"));
+    if (btn) {
+      btn.classList.add("active");
+      updateEnrollSeg(btn);
+    }
+    document.getElementById("panel-file").style.display = tab === "file" ? "block" : "none";
+    document.getElementById("panel-cam").style.display = tab === "webcam" ? "block" : "none";
+    if (tab === "webcam" && !mediaStream) startCamera();
+  }
+
+  async function startCamera() {
+    const video = document.getElementById("webcam-video");
+    const overlay = document.getElementById("webcam-overlay-msg");
+    const toggleBtn = document.getElementById("btn-toggle-cam");
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" }, audio: false });
+      video.srcObject = mediaStream;
+      overlay.textContent = "Camera active.";
+      toggleBtn.textContent = "Stop Camera";
+      document.getElementById("btn-snap-single").disabled = false;
+    } catch (err) {
+      overlay.textContent = "Camera error: " + err.message;
+    }
+  }
+
+  function stopCamera() {
+    if (mediaStream) {
+      mediaStream.getTracks().forEach(t => t.stop());
+      mediaStream = null;
+    }
+    const video = document.getElementById("webcam-video");
+    if (video) video.srcObject = null;
+    document.getElementById("btn-toggle-cam").textContent = "Start Camera";
+    document.getElementById("btn-snap-single").disabled = true;
+  }
+
+  function toggleCamera() {
+    if (mediaStream) stopCamera();
+    else startCamera();
+  }
+
+  function getNextEmptySlot() {
+    for (let i = 0; i < TOTAL_SLOTS; i++) if (!slots[i]) return i;
+    return -1;
+  }
+
+  function targetSlot(idx) {
+    currentTargetSlot = idx;
+  }
+
+  function setSlot(idx, blob, dataUrl, name) {
+    slots[idx] = { blob, name };
+    const img = document.getElementById("slot-img-" + idx);
+    const empty = document.getElementById("slot-empty-" + idx);
+    const del = document.getElementById("slot-del-" + idx);
+    img.src = dataUrl;
+    img.style.display = "block";
+    empty.style.display = "none";
+    del.style.display = "block";
+    updateSlotCounter();
+  }
+
+  function removeSlot(idx, e) {
+    if (e) e.stopPropagation();
+    slots[idx] = null;
+    document.getElementById("slot-img-" + idx).style.display = "none";
+    document.getElementById("slot-empty-" + idx).style.display = "flex";
+    document.getElementById("slot-del-" + idx).style.display = "none";
+    updateSlotCounter();
+  }
+
+  function updateSlotCounter() {
+    const count = slots.filter(Boolean).length;
+    document.getElementById("slot-counter-text").textContent = count + " of 5 captured";
+    document.getElementById("btn-submit-enroll").disabled = count !== TOTAL_SLOTS;
+  }
+
+  function snapSingle() {
+    const video = document.getElementById("webcam-video");
+    if (!video || !video.videoWidth) return;
+    const canvas = document.getElementById("webcam-canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(blob => {
+      const idx = getNextEmptySlot();
+      const target = idx !== -1 ? idx : currentTargetSlot;
+      setSlot(target, blob, canvas.toDataURL("image/jpeg", 0.95), "webcam_" + (target + 1) + ".jpg");
+    }, "image/jpeg", 0.95);
+  }
+
+  function handleFiles(files) {
+    Array.from(files)
+      .filter(f => f.type.startsWith("image/") || f.name.toLowerCase().endsWith(".heic"))
+      .forEach(file => {
+        const idx = getNextEmptySlot();
+        if (idx === -1) return;
+        const reader = new FileReader();
+        reader.onload = e => setSlot(idx, file, e.target.result, file.name);
+        reader.readAsDataURL(file);
+      });
+  }
+
+  async function handleEnrollSubmit(e) {
+    e.preventDefault();
+    const rollNo = document.getElementById("roll_no").value.trim().toUpperCase();
+    const name = document.getElementById("name").value.trim();
+    const submitBtn = document.getElementById("btn-submit-enroll");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Extracting {{ embedding_dim }}-d {{ active_recognizer }} Embeddings...";
+
+    const formData = new FormData();
+    formData.append("roll_no", rollNo);
+    formData.append("name", name);
+    formData.append("csrf_token", window.AppUI.getCsrfToken());
+    slots.forEach((s, idx) => formData.append("photos", s.blob, s.name || ("capture_" + (idx + 1) + ".jpg")));
+
+    try {
+      const res = await fetch("/enroll", {
+        method: "POST",
+        body: formData,
+        headers: { "X-Requested-With": "XMLHttpRequest", "X-CSRFToken": window.AppUI.getCsrfToken() }
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        window.AppUI.showToast(data.message || "Student enrolled!", "success");
+        setTimeout(() => window.location.reload(), 1000);
+      } else {
+        window.AppUI.showToast(data.error || "Enrollment rejected.", "error");
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Verify Quality & Enroll Student";
+      }
+    } catch (err) {
+      window.AppUI.showToast(err.message, "error");
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Verify Quality & Enroll Student";
+    }
+  }
+
+  function toggleOptOutCard() {
+    const form = document.getElementById("optout-form");
+    form.style.display = form.style.display === "none" ? "block" : "none";
+  }
+
+  async function handleOptOutSubmit(e) {
+    e.preventDefault();
+    const form = document.getElementById("optout-form");
+    const formData = new FormData(form);
+    try {
+      const res = await fetch("/enroll/opt_out", {
+        method: "POST",
+        body: formData,
+        headers: { "X-Requested-With": "XMLHttpRequest", "X-CSRFToken": window.AppUI.getCsrfToken() }
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        window.AppUI.showToast(data.message, "success");
+        setTimeout(() => window.location.reload(), 800);
+      } else {
+        window.AppUI.showToast(data.error || "Failed to register student.", "error");
+      }
+    } catch (err) {
+      window.AppUI.showToast(err.message, "error");
+    }
+  }
+
+  function inspectStudent(src, title) {
+    const dlg = document.getElementById("student-inspector");
+    document.getElementById("student-inspector-img").src = src;
+    document.getElementById("student-inspector-title").textContent = title;
+    dlg.showModal();
+  }
+
+  function confirmDelete(rollNo, name) {
+    return confirm('Delete student "' + name + '" (' + rollNo + ')? This removes their templates and attendance records.');
+  }
+
+  function filterGallery() {
+    const q = (document.getElementById("gallery-search").value || "").toLowerCase();
+    document.querySelectorAll(".gallery-row").forEach(row => {
+      row.style.display = row.textContent.toLowerCase().includes(q) ? "" : "none";
+    });
+  }
+</script>
+{% endblock %}

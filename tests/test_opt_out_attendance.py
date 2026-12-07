@@ -180,7 +180,7 @@ class TestOptOutAttendance(unittest.TestCase):
         self.assertEqual(get_resp.status_code, 200)
         html = get_resp.get_data(as_text=True)
         self.assertIn(roll_no, html)
-        self.assertIn("🛡️ OPT-OUT", html)
+        self.assertIn("OPT-OUT", html)
 
     def test_05_web_toggle_consent_endpoint(self):
         """Test web endpoint POST /student/<roll_no>/toggle_consent."""

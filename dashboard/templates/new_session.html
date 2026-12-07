@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% from "macros/icons.html" import icon %}
+{% set active_nav = 'new_session' %}
+
+{% block title %}New Attendance Session | Face Attendance{% endblock %}
+
+{% block content %}
+<div style="display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 0.75rem;">
+  <div>
+    <h1 style="font-size: 1.5rem; font-weight: 700;">New Attendance Session</h1>
+    <p style="color: var(--text-secondary); font-size: 0.875rem; margin-top: 0.2rem;">
+      Upload 1 to 5+ high-resolution classroom photos to detect students and log attendance locally.
+    </p>
+  </div>
+  <span class="badge badge-present tabular-nums">{{ total_enrolled }} Enrolled Students</span>
+</div>
+
+<div class="card" style="max-width: 860px; margin: 0 auto;">
+  <h2 style="font-size: 1.05rem; font-weight: 600; margin-bottom: 1.15rem; display: flex; align-items: center; gap: 0.5rem;">
+    {{ icon('camera', 16) }}
+    <span>Session Setup &amp; Classroom Photos Intake</span>
+  </h2>
+
+  <form id="session-form" method="POST" action="/session/new" enctype="multipart/form-data" onsubmit="handleSessionSubmit(event)">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+    <div style="display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 1rem; margin-bottom: 1.25rem;">
+      <div>
+        <label for="session_name" style="display: block; font-size: 0.8rem; font-weight: 500; color: var(--text-secondary); margin-bottom: 0.35rem;">
+          Session Name / Lecture Title
+        </label>
+        <input type="text" id="session_name" name="session_name" class="input" placeholder="e.g. CS101 Lecture 5" required>
+      </div>
+      <div>
+        <label for="session_date" style="display: block; font-size: 0.8rem; font-weight: 500; color: var(--text-secondary); margin-bottom: 0.35rem;">
+          Session Date
+        </label>
+        <input type="date" id="session_date" name="session_date" class="input tabular-nums" value="{{ today_date }}" required>
+      </div>
+    </div>
+
+    <div id="class-dropzone"
+         onclick="document.getElementById('class-photos-input').click()"
+         style="border: 1px dashed var(--border-strong); border-radius: var(--radius-md); padding: 2rem 1rem; text-align: center; cursor: pointer; background: var(--bg-canvas); margin-bottom: 1rem;">
+      <input type="file" id="class-photos-input" name="class_photos" multiple accept="image/*,.heic,.HEIC" style="display: none;" onchange="handleClassFiles(this.files)">
+      <div style="color: var(--text-secondary); margin-bottom: 0.5rem;">{{ icon('upload', 22) }}</div>
+      <div style="font-weight: 600; font-size: 0.9rem; margin-bottom: 0.25rem;">
+        Drop classroom photos here or click to browse
+      </div>
+      <div style="font-size: 0.8rem; color: var(--text-muted);">
+        Supports JPG, PNG, WebP, HEIC &bull; 3&ndash;5 panoramic angles recommended
+      </div>
+    </div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+      <span id="file-counter-badge" class="badge badge-visitor tabular-nums">0 photos selected</span>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="clearSelectedFiles()">Clear Selection</button>
+    </div>
+
+    <div id="selected-files-list" style="display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 1.25rem;"></div>
+
+    <div class="surface-elevated" style="margin-bottom: 1.25rem;">
+      <div style="font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.5rem; display: flex; align-items: center; gap: 0.4rem;">
+        {{ icon('sliders', 14) }}
+        <span>Local Pipeline Configuration</span>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 0.4rem;">
+        <span class="badge badge-visitor">100% Offline CPU</span>
+        <span class="badge badge-visitor">YuNet Detector (conf &ge; 0.80)</span>
+        <span class="badge badge-visitor">{{ active_recognizer }} {{ embedding_dim }}-d</span>
+        <span class="badge badge-visitor tabular-nums">Threshold: {{ calib.threshold }} | Margin: {{ calib.margin }}</span>
+      </div>
+    </div>
+
+    <button type="submit" id="btn-process-session" class="btn btn-primary" style="width: 100%; padding: 0.65rem;" disabled>
+      {{ icon('chevron-right', 15) }}
+      <span>Run Face Attendance Pipeline</span>
+    </button>
+  </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  let selectedFiles = [];
+
+  const dropzone = document.getElementById("class-dropzone");
+  if (dropzone) {
+    ["dragenter", "dragover"].forEach(ev => {
+      dropzone.addEventListener(ev, e => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.style.borderColor = "var(--accent-interactive)";
+      });
+    });
+    ["dragleave", "drop"].forEach(ev => {
+      dropzone.addEventListener(ev, e => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.style.borderColor = "var(--border-strong)";
+      });
+    });
+    dropzone.addEventListener("drop", e => {
+      handleClassFiles(e.dataTransfer.files);
+    });
+  }
+
+  function handleClassFiles(files) {
+    const valid = Array.from(files).filter(f => f.type.startsWith("image/") || f.name.toLowerCase().endsWith(".heic"));
+    selectedFiles = selectedFiles.concat(valid);
+    renderSelectedFiles();
+  }
+
+  function clearSelectedFiles() {
+    selectedFiles = [];
+    document.getElementById("class-photos-input").value = "";
+    renderSelectedFiles();
+  }
+
+  function renderSelectedFiles() {
+    const badge = document.getElementById("file-counter-badge");
+    const list = document.getElementById("selected-files-list");
+    const btn = document.getElementById("btn-process-session");
+
+    badge.textContent = selectedFiles.length + (selectedFiles.length === 1 ? " photo selected" : " photos selected");
+    btn.disabled = selectedFiles.length === 0;
+    list.innerHTML = "";
+
+    selectedFiles.forEach((f, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "badge badge-visitor";
+      chip.textContent = f.name;
+      list.appendChild(chip);
+    });
+  }
+
+  function handleSessionSubmit(e) {
+    if (selectedFiles.length === 0) {
+      e.preventDefault();
+      window.AppUI.showToast("Please select at least 1 classroom photo.", "error");
+      return;
+    }
+    const dt = new DataTransfer();
+    selectedFiles.forEach(f => dt.items.add(f));
+    document.getElementById("class-photos-input").files = dt.files;
+
+    const btn = document.getElementById("btn-process-session");
+    btn.disabled = true;
+    btn.textContent = "Processing " + selectedFiles.length + " photos locally with YuNet & {{ active_recognizer }}...";
+  }
+</script>
+{% endblock %}

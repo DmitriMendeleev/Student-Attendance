@@ -53,7 +53,7 @@ class TestNewSessionWeb(unittest.TestCase):
             self.assertIn("name=\"session_name\"", html)
             self.assertIn("name=\"session_date\"", html)
             self.assertIn("name=\"class_photos\"", html)
-            self.assertIn("Enrolled Students in Gallery", html)
+            self.assertIn("Enrolled Students", html)
 
     def test_02_post_new_session_with_photos(self):
         """POST /session/new uploads class photos and runs local batch attendance."""

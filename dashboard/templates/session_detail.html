@@ -1,0 +1,409 @@
+{% extends "base.html" %}
+{% from "macros/icons.html" import icon %}
+{% set active_nav = 'sessions' %}
+
+{% block title %}{{ session.session_name }} | Face Attendance{% endblock %}
+
+{% block content %}
+<!-- Header -->
+<div style="display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 0.75rem;">
+  <div>
+    <div style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 0.25rem;">
+      <a href="/sessions" style="color: var(--text-secondary);">Sessions</a>
+      <span>/</span>
+      <span class="tabular-nums">#{{ session.id }}</span>
+    </div>
+    <h1 style="font-size: 1.5rem; font-weight: 700;">{{ session.session_name }}</h1>
+    <p style="color: var(--text-secondary); font-size: 0.85rem; margin-top: 0.2rem;" class="tabular-nums">
+      Date: {{ session.session_date }} &bull; Enrolled Cohort: {{ kpi.enrolled }}
+    </p>
+  </div>
+  <div style="display: inline-flex; gap: 0.5rem; flex-wrap: wrap;">
+    {% if unresolved_count > 0 %}
+      <a href="/session/{{ session.id }}/review" class="btn btn-interactive">
+        {{ icon('eye', 15) }}
+        <span>Review Queue ({{ unresolved_count }})</span>
+      </a>
+    {% endif %}
+    <a href="/session/{{ session.id }}/export" class="btn">
+      {{ icon('download', 15) }}
+      <span>Export CSV</span>
+    </a>
+  </div>
+</div>
+
+<!-- KPI Strip -->
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.9rem; margin-bottom: 1rem;">
+  <div class="card">
+    <div style="font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em;">Confirmed Present</div>
+    <div class="kpi-num tabular-nums" id="metric-present" style="font-size: 1.75rem; font-weight: 700; color: var(--status-present); margin-top: 0.25rem;">
+      <span id="kpi-present">{{ kpi.present }}</span>
+    </div>
+  </div>
+  <div class="card">
+    <div style="font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em;">To Be Verified</div>
+    <div class="kpi-num tabular-nums" id="metric-review" style="font-size: 1.75rem; font-weight: 700; color: var(--status-review); margin-top: 0.25rem;">
+      <span id="kpi-review">{{ kpi.review }}</span>
+    </div>
+  </div>
+  <div class="card">
+    <div style="font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em;">Derived Absent</div>
+    <div class="kpi-num tabular-nums" id="metric-absent" style="font-size: 1.75rem; font-weight: 700; color: var(--status-absent); margin-top: 0.25rem;">
+      <span id="kpi-absent">{{ kpi.absent }}</span>
+    </div>
+  </div>
+</div>
+
+{% set total_kpi = kpi.enrolled if kpi.enrolled > 0 else 1 %}
+<div class="segbar" style="margin-bottom: 1.5rem;">
+  <div class="segbar-present" style="width: {{ (kpi.present * 100 / total_kpi) }}%;"></div>
+  <div class="segbar-review" style="width: {{ (kpi.review * 100 / total_kpi) }}%;"></div>
+  <div class="segbar-absent" style="width: {{ (kpi.absent * 100 / total_kpi) }}%;"></div>
+</div>
+<div style="display: none;" id="kpi-enrolled">{{ kpi.enrolled }}</div>
+
+<!-- Manual Attendance & Opt-Out Roll Call -->
+<div class="card" style="margin-bottom: 1.5rem;">
+  <div style="margin-bottom: 0.75rem;">
+    <h3 style="font-size: 0.95rem; font-weight: 600; display: flex; align-items: center; gap: 0.45rem;">
+      {{ icon('shield-check', 15) }}
+      <span>Manual Attendance &amp; Opt-Out Roll Call</span>
+    </h3>
+    <p style="color: var(--text-secondary); font-size: 0.8rem; margin-top: 0.15rem;">
+      Manually mark attendance for students who opted out of facial recognition (DPDP Act) or require manual check-in.
+    </p>
+  </div>
+  <div style="display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: flex-end;">
+    <div style="flex: 1.5; min-width: 240px;">
+      <label for="quick-roll-select" style="display: block; font-size: 0.75rem; color: var(--text-secondary); margin-bottom: 0.25rem;">Select Student</label>
+      <select id="quick-roll-select" class="select">
+        <option value="" disabled selected>Choose student from roster...</option>
+        {% for s in absent_students %}
+          {% set c_stat = consent_map.get(s.roll_no) if consent_map else None %}
+          {% set is_opt = (c_stat in ['WITHDRAWN', 'REFUSED'] or (s.emb_bytes is defined and s.emb_bytes == 0)) %}
+          <option value="{{ s.roll_no }}">
+            {{ s.roll_no }} - {{ s.name }} {% if is_opt %}[OPT-OUT MANUAL]{% endif %}
+          </option>
+        {% endfor %}
+      </select>
+    </div>
+    <div style="flex: 2; min-width: 220px;">
+      <label for="quick-reason-input" style="display: block; font-size: 0.75rem; color: var(--text-secondary); margin-bottom: 0.25rem;">Audit Reason</label>
+      <input type="text" id="quick-reason-input" class="input" value="Manual roll call (Non-biometric / Opt-out)">
+    </div>
+    <button type="button" class="btn btn-primary" onclick="submitQuickManualAttendance('{{ session.id }}')">
+      {{ icon('check', 14) }}
+      <span>Mark Present</span>
+    </button>
+  </div>
+</div>
+
+<!-- Segmented Filter Bar & Instant Search -->
+<div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 1.25rem; flex-wrap: wrap;">
+  <div class="segmented-control" id="session-filter-control">
+    <div class="seg-indicator" id="seg-indicator"></div>
+    <button type="button" class="active" data-filter="all" onclick="setFilter('all', this)">All</button>
+    <button type="button" data-filter="present" onclick="setFilter('present', this)">Present</button>
+    <button type="button" data-filter="manual" onclick="setFilter('manual', this)">Manually Approved</button>
+    <button type="button" data-filter="absent" onclick="setFilter('absent', this)">Zero-Candidate Absent</button>
+    <button type="button" data-filter="optout" onclick="setFilter('optout', this)">Opted Out</button>
+  </div>
+  <div style="min-width: 240px; flex: 0 1 300px;">
+    <input type="text" id="session-search" class="input" placeholder="Filter by roll or name..." oninput="applyFilters()">
+  </div>
+</div>
+
+<!-- Zero-Candidate Enrolled Students -->
+{% if zero_candidates %}
+<div class="card filter-section" data-section="absent" style="margin-bottom: 1.5rem;">
+  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.9rem; flex-wrap: wrap; gap: 0.5rem;">
+    <div>
+      <h3 style="font-size: 0.95rem; font-weight: 600;">Zero-Candidate Enrolled Students</h3>
+      <p style="color: var(--text-secondary); font-size: 0.8rem;">
+        {{ zero_candidates|length }} enrolled student(s) never appeared in any candidate matches or review items.
+      </p>
+    </div>
+    <span class="badge badge-absent tabular-nums">{{ zero_candidates|length }} Absent</span>
+  </div>
+
+  <div class="face-grid">
+    {% for z in zero_candidates %}
+    {% set c_stat = consent_map.get(z.roll_no) if consent_map else None %}
+    {% set is_opt = (c_stat in ['WITHDRAWN', 'REFUSED'] or (z.emb_bytes is defined and z.emb_bytes == 0)) %}
+    <div class="surface-elevated filter-item"
+         id="zero-cand-{{ z.roll_no }}"
+         data-category="{{ 'optout' if is_opt else 'absent' }}"
+         data-search="{{ z.roll_no }} {{ z.name }}"
+         style="padding: 0.65rem; display: flex; flex-direction: column; gap: 0.5rem;">
+      <div class="face-grid-item" style="cursor: pointer;" data-inspect-src="/student/{{ z.roll_no }}/thumbnail" onclick="inspectImage('/student/{{ z.roll_no }}/thumbnail', '{{ z.roll_no }} - {{ z.name }}')">
+        <img src="/student/{{ z.roll_no }}/thumbnail" alt="{{ z.name }}" loading="lazy">
+      </div>
+      <div>
+        <div style="font-weight: 600; font-size: 0.82rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="{{ z.name }}">{{ z.name }}</div>
+        <div class="roll-no" style="font-size: 0.75rem; color: var(--text-muted);">{{ z.roll_no }}</div>
+      </div>
+      <div style="display: flex; gap: 0.3rem; flex-wrap: wrap; align-items: center;">
+        <span class="badge badge-absent" id="badge-absent-{{ z.roll_no }}">ABSENT</span>
+        {% if is_opt %}
+          <span class="badge badge-visitor">OPT-OUT</span>
+        {% endif %}
+      </div>
+      <button type="button"
+              class="btn btn-primary btn-sm"
+              id="btn-mark-present-{{ z.roll_no }}"
+              onclick="markZeroCandidatePresent('{{ session.id }}', '{{ z.roll_no }}', '{{ z.name }}')">
+        {{ icon('check', 13) }}
+        <span>Mark Present</span>
+      </button>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<!-- Manually Approved Faces -->
+{% if approved_reviews %}
+<div class="card filter-section" id="approved-faces-section" data-section="manual" style="margin-bottom: 1.5rem;">
+  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.9rem;">
+    <h3 style="font-size: 0.95rem; font-weight: 600; display: flex; align-items: center; gap: 0.4rem;">
+      {{ icon('user-check', 15) }}
+      <span>Manually Approved Faces</span>
+    </h3>
+    <span class="badge badge-present tabular-nums">{{ approved_reviews|length }} Approved</span>
+  </div>
+  <div id="approved-reviews-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 0.75rem;">
+    {% for rev in approved_reviews %}
+    <div class="surface-elevated filter-item"
+         id="approved-rev-{{ rev.id }}"
+         data-category="manual"
+         data-search="{{ rev.resolved_roll_no }} {{ rev.resolved_name or '' }}"
+         style="display: flex; gap: 0.65rem; align-items: center; padding: 0.65rem;">
+      <img src="/review/{{ rev.id }}/chip" alt="Approved Face" style="width: 48px; height: 48px; border-radius: var(--radius-sm); object-fit: cover; border: 1px solid var(--border-subtle);">
+      <div style="flex: 1; min-width: 0;">
+        <div style="font-weight: 600; font-size: 0.82rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+          {{ rev.resolved_name or rev.resolved_roll_no }}
+        </div>
+        <div class="roll-no" style="font-size: 0.75rem; color: var(--text-muted);">{{ rev.resolved_roll_no }}</div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="undoApprovedFace('{{ rev.id }}', '{{ session.id }}')">
+        {{ icon('undo', 13) }}
+        <span>Undo</span>
+      </button>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
+<!-- Attendance Records Table -->
+<div class="card" style="padding: 0; overflow: hidden;">
+  <div style="padding: 1rem 1.25rem; border-bottom: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center;">
+    <h3 style="font-size: 0.95rem; font-weight: 600;">Attendance Roster</h3>
+    <span class="badge badge-visitor tabular-nums">{{ attendance|length }} Records</span>
+  </div>
+  {% if attendance %}
+  <div class="table-wrap" style="border: none; border-radius: 0;">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Roll No</th>
+          <th>Name</th>
+          <th>Status</th>
+          <th>Method</th>
+          <th>Confidence</th>
+          <th>Timestamp</th>
+          <th style="text-align: right;">Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in attendance %}
+        <tr class="filter-item"
+            id="att-row-{{ row.roll_no }}"
+            data-category="{{ 'manual' if row.manual else 'present' }}"
+            data-search="{{ row.roll_no }} {{ row.name }}">
+          <td class="roll-no" style="font-weight: 600;">{{ row.roll_no }}</td>
+          <td>{{ row.name }}</td>
+          <td>
+            <span class="badge {{ 'badge-present' if row.status == 'PRESENT' else 'badge-absent' }}">
+              {{ row.status }}
+            </span>
+          </td>
+          <td>
+            {% if row.manual %}
+              <span class="badge badge-review">MANUAL</span>
+            {% else %}
+              <span class="badge badge-present">AUTO</span>
+            {% endif %}
+          </td>
+          <td class="confidence tabular-nums">{{ "%.4f"|format(row.confidence or 0.0) }}</td>
+          <td class="tabular-nums" style="color: var(--text-muted); font-size: 0.78rem;">{{ row.timestamp }}</td>
+          <td style="text-align: right;">
+            {% if row.status == 'PRESENT' %}
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-unmark-{{ row.roll_no }}" onclick="unmarkStudentPresent('{{ session.id }}', '{{ row.roll_no }}')">
+                {{ icon('undo', 13) }}
+                <span>Undo</span>
+              </button>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty-state" style="border: none; border-radius: 0;">
+    <p>No confirmed attendance records yet for this session.</p>
+  </div>
+  {% endif %}
+</div>
+
+<dialog id="inspect-dialog">
+  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+    <h3 id="inspect-title" style="font-size: 0.95rem; font-weight: 600;">Student Preview</h3>
+    <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('inspect-dialog').close()">
+      {{ icon('x', 14) }}
+    </button>
+  </div>
+  <img id="inspect-img" src="" alt="Preview" style="width: 100%; border-radius: var(--radius-md); border: 1px solid var(--border-subtle);">
+</dialog>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  let currentFilter = "all";
+
+  function withViewTransition(fn) {
+    if (document.startViewTransition) {
+      document.startViewTransition(fn);
+    } else {
+      fn();
+    }
+  }
+
+  function updateSegIndicator(btn) {
+    const ind = document.getElementById("seg-indicator");
+    if (!ind || !btn) return;
+    ind.style.width = btn.offsetWidth + "px";
+    ind.style.transform = "translateX(" + (btn.offsetLeft - 3) + "px)";
+  }
+
+  window.addEventListener("DOMContentLoaded", () => {
+    const activeBtn = document.querySelector("#session-filter-control button.active");
+    if (activeBtn) updateSegIndicator(activeBtn);
+  });
+
+  function setFilter(filterVal, btn) {
+    currentFilter = filterVal;
+    document.querySelectorAll("#session-filter-control button").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    updateSegIndicator(btn);
+    withViewTransition(applyFilters);
+  }
+
+  function applyFilters() {
+    const query = (document.getElementById("session-search").value || "").toLowerCase().trim();
+    document.querySelectorAll(".filter-item").forEach(el => {
+      const cat = el.getAttribute("data-category") || "";
+      const text = (el.getAttribute("data-search") || el.textContent || "").toLowerCase();
+      const matchesCat = (currentFilter === "all") || (cat === currentFilter);
+      const matchesSearch = !query || text.includes(query);
+      el.style.display = (matchesCat && matchesSearch) ? "" : "none";
+    });
+  }
+
+  function inspectImage(src, title) {
+    const dlg = document.getElementById("inspect-dialog");
+    document.getElementById("inspect-img").src = src;
+    document.getElementById("inspect-title").textContent = title;
+    dlg.showModal();
+  }
+
+  function updateKpis(data) {
+    const kpiPres = document.getElementById("kpi-present");
+    if (kpiPres && (data.present !== undefined || data.confirmed_present !== undefined)) {
+      kpiPres.textContent = data.present !== undefined ? data.present : data.confirmed_present;
+    }
+    const kpiAbs = document.getElementById("kpi-absent");
+    if (kpiAbs && (data.absent !== undefined || data.derived_absent !== undefined)) {
+      kpiAbs.textContent = data.absent !== undefined ? data.absent : data.derived_absent;
+    }
+    const kpiRev = document.getElementById("kpi-review");
+    if (kpiRev && (data.review !== undefined || data.to_be_verified !== undefined)) {
+      kpiRev.textContent = data.review !== undefined ? data.review : data.to_be_verified;
+    }
+  }
+
+  async function markZeroCandidatePresent(sessionId, rollNo, name) {
+    const btn = document.getElementById("btn-mark-present-" + rollNo);
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Marking...";
+    }
+    try {
+      const data = await window.AppUI.postJson("/session/" + sessionId + "/student/" + rollNo + "/mark_present", {
+        reason: "Manual override (zero-candidate)"
+      });
+      updateKpis(data);
+      const card = document.getElementById("zero-cand-" + rollNo);
+      if (card) card.remove();
+      window.AppUI.showToast(rollNo + " (" + name + ") marked PRESENT.", "success");
+    } catch (err) {
+      window.AppUI.showToast(err.message, "error");
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Mark Present";
+      }
+    }
+  }
+
+  async function submitQuickManualAttendance(sessionId) {
+    const select = document.getElementById("quick-roll-select");
+    const reasonInput = document.getElementById("quick-reason-input");
+    const rollNo = select ? select.value : "";
+    const reason = reasonInput ? reasonInput.value.trim() : "Manual roll call (Non-biometric / Opt-out)";
+    if (!rollNo) {
+      window.AppUI.showToast("Please select a student first.", "error");
+      return;
+    }
+    try {
+      const data = await window.AppUI.postJson("/session/" + sessionId + "/student/" + rollNo + "/mark_present", {
+        reason: reason || "Manual roll call (Non-biometric / Opt-out)"
+      });
+      updateKpis(data);
+      window.AppUI.showToast(data.message || (rollNo + " marked PRESENT."), "success");
+      setTimeout(() => window.location.reload(), 600);
+    } catch (err) {
+      window.AppUI.showToast(err.message, "error");
+    }
+  }
+
+  async function unmarkStudentPresent(sessionId, rollNo) {
+    const btn = document.getElementById("btn-unmark-" + rollNo);
+    if (btn) btn.disabled = true;
+    try {
+      const data = await window.AppUI.postJson("/session/" + sessionId + "/student/" + rollNo + "/unmark_present", {});
+      updateKpis(data);
+      const row = document.getElementById("att-row-" + rollNo);
+      if (row) row.remove();
+      window.AppUI.showToast("Rolled back attendance for " + rollNo + ".", "success");
+    } catch (err) {
+      window.AppUI.showToast(err.message, "error");
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function undoApprovedFace(reviewId, sessionId) {
+    const card = document.getElementById("approved-rev-" + reviewId);
+    if (card) card.style.opacity = "0.5";
+    try {
+      const data = await window.AppUI.postJson("/review/" + reviewId + "/unassign", {});
+      updateKpis(data);
+      if (card) card.remove();
+      window.AppUI.showToast("Unassigned review #" + reviewId + ".", "success");
+    } catch (err) {
+      window.AppUI.showToast(err.message, "error");
+      if (card) card.style.opacity = "1";
+    }
+  }
+</script>
+{% endblock %}
