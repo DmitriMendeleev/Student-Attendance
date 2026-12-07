@@ -180,18 +180,6 @@ def main():
     # Ensure ArcFace MobileFaceNet (w600k_mbf.onnx) is downloaded & verified
     arcface_dest = "models/w600k_mbf.onnx"
     arcface_sha256 = "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f"
-    arcface_sources = [
-        {
-            "url": "https://huggingface.co/lithiumice/insightface/resolve/main/models/buffalo_sc/w600k_mbf.onnx",
-            "sha256": arcface_sha256,
-            "type": "PRIMARY",
-        },
-        {
-            "url": "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/buffalo_l/w600k_mbf.onnx",
-            "sha256": arcface_sha256,
-            "type": "FALLBACK",
-        },
-    ]
     if args.verify_only:
         verify_file(arcface_dest, arcface_sha256)
         print("[✓] ARCFACE verified successfully.")
@@ -201,9 +189,24 @@ def main():
             print(f"[✓] Already downloaded and verified: {arcface_dest}")
         except Exception as e:
             print(f"[!] Existing file corrupted or invalid ({e}). Re-downloading...")
-            download_model("arcface", arcface_sources, arcface_dest)
-    else:
-        download_model("arcface", arcface_sources, arcface_dest)
+            os.remove(arcface_dest)
+
+    if not args.verify_only and not os.path.exists(arcface_dest):
+        import zipfile
+        zip_url = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip"
+        zip_path = "models/buffalo_sc.zip"
+        print(f"\nModel [ARCFACE]:\n  Target Path:    {arcface_dest}\n  Primary URL:    {zip_url}")
+        req = urllib.request.Request(
+            zip_url,
+            headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp, open(zip_path, "wb") as out_f:
+            out_f.write(resp.read())
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extract("w600k_mbf.onnx", "models")
+        os.remove(zip_path)
+        verify_file(arcface_dest, arcface_sha256)
+        print(f"[✓] Successfully verified: {arcface_dest} (SHA256: {arcface_sha256})")
 
     print("\n[✓] All models acquired and verified successfully!")
 
