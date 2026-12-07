@@ -132,3 +132,11 @@ PASS: Auto-Mark PRESENT       FAIL: Dispatch to Needs Review Queue
 1. **Pose Deviation**: Face detection degrades when yaw angles exceed $\pm 45^\circ$ or pitch exceeds $\pm 30^\circ$.
 2. **Heavy Occlusion**: Medical masks or extreme hand-to-face occlusions reduce recognizable facial area, dropping similarity below the $0.50$ threshold into the review queue.
 3. **Severe Motion Blur**: Images with Laplacian focus variance $< 50.0$ are rejected by design to prevent degenerate template generation.
+
+---
+
+## 6. Model Migration: SFace (128-d) to ArcFace (512-d)
+
+- **Limitations of SFace (128-d):** On small, off-angle back-row classroom crops, SFace exhibited narrow margins between lookalike students and high impostor overlap (`0.40–0.55`).
+- **Why ArcFace (`w600k_mbf.onnx`) Solved It:** Additive angular margin loss in 512-d hyperspherical space widened cross-identity separation (`noise_floor = 0.3822`, `threshold = 0.5000`, `margin = 0.0800`) at ~8.3 ms/face on CPU.
+- **Data & Schema Migration (`scripts/migrate_to_arcface.py`):** Because 128-d SFace vectors and 512-d ArcFace vectors are dimensionally incompatible, `scripts/migrate_to_arcface.py` backed up `attendance.db` and re-extracted $L_2$-normalized 512-d float32 embeddings (`2,048` bytes) directly from stored $112 \times 112$ enrollment face crops—avoiding student re-enrollment and preserving all `students`, `sessions`, `attendance`, and `audit_log` foreign keys. Runtime queries filter `WHERE model_name = 'arcface' AND LENGTH(embedding) = 2048`.

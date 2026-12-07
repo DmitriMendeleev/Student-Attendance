@@ -11,6 +11,10 @@ Offline face-recognition attendance system built with OpenCV DNN, YuNet, 512-d M
 3. **Matching & Threshold Gating (`recognize.py`, `process_batch.py`):** Query vectors are scored against enrolled student templates in SQLite (`db/`) using cosine similarity. A match is accepted only when both the top-1 score (`>= 0.50`) and the top-1 vs. top-2 student margin (`>= 0.08`) clear the thresholds in `calibration.json` and `config.yaml`.
 4. **Review Queue & Opt-Out (`dashboard/`):** Low-confidence detections (`< 0.50`, tagged `UNIDENTIFIED_VISITOR`) and thin-margin matches go to a Flask review queue for manual assignment or rejection. Students who opt out of biometrics are excluded from recognition and marked via manual roll call.
 
+## Recognition Model & Migration
+
+The active recognizer is 512-d MobileFaceNet-ArcFace (`models/w600k_mbf.onnx`), which replaced 128-d SFace to widen impostor separation on small back-row classroom crops. Existing enrollments were migrated in place from stored 112x112 face thumbnails via `scripts/migrate_to_arcface.py` without re-enrolling students. Legacy SFace (`recognizers/sface.py`) is retained solely for benchmarking in `eval/benchmark_recognizers.py`. See [docs/model_card.md](docs/model_card.md) for details.
+
 ## Screenshots
 
 ### Session attendance view
