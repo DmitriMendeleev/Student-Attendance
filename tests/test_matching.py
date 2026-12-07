@@ -188,6 +188,10 @@ class TestPhase4(unittest.TestCase):
         print(f"[✓] Non-first template win (template #{winning_template+1}) and distinct student margin verified!")
         print("=" * 75)
 
+    @unittest.skipUnless(
+        os.path.exists("data/session_2026-04-28/IMG_20260428_165139188.jpg"),
+        "Requires gitignored local classroom photo fixture",
+    )
     def test_alignment_consistency(self):
         """
         Evidence Contract (c):

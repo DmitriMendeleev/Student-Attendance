@@ -33,6 +33,10 @@ from models import get_models
 from dashboard.app import app, APP_CONFIG
 
 
+@unittest.skipUnless(
+    os.path.exists("data/session_2026-04-28/IMG_20260428_165139188.jpg"),
+    "Requires gitignored local classroom photo fixture",
+)
 class TestWebEnrollment(unittest.TestCase):
     admin_password = "admin"
 

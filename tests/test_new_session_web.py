@@ -55,6 +55,10 @@ class TestNewSessionWeb(unittest.TestCase):
             self.assertIn("name=\"class_photos\"", html)
             self.assertIn("Enrolled Students", html)
 
+    @unittest.skipUnless(
+        os.path.exists("data/session_2026-04-28/IMG_20260428_165139188.jpg"),
+        "Requires gitignored local classroom photo fixture",
+    )
     def test_02_post_new_session_with_photos(self):
         """POST /session/new uploads class photos and runs local batch attendance."""
         admin_pwd = APP_CONFIG.get("password") or "admin"
