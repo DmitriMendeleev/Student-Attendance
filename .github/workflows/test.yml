@@ -52,7 +52,7 @@ jobs:
         run: |
           python -c "import db; db.init_db('attendance.db')"
           python -m migrations.runner
-          python scripts/synthetic_data.py
+          PYTHONPATH=. python scripts/synthetic_data.py
 
       - name: Run unit and integration tests
         run: python -m unittest discover -s tests
