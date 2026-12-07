@@ -52,7 +52,7 @@ jobs:
         run: |
           python -c "import db; db.init_db('attendance.db')"
           python -m migrations.runner
-          PYTHONPATH=. python scripts/synthetic_data.py
+          python -c "import numpy as np, cv2, db; e=np.random.randn(5,512).astype(np.float32); e/=np.linalg.norm(e,axis=1,keepdims=True); _,t=cv2.imencode('.jpg', np.full((112,112,3),180,dtype=np.uint8)); db.enroll_student('CS01','Demo Student 1',e,t.tobytes(),'attendance.db'); db.enroll_student('CS02','Demo Student 2',e,t.tobytes(),'attendance.db')"
 
       - name: Run unit and integration tests
         run: python -m unittest discover -s tests
